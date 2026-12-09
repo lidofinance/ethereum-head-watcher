@@ -9,7 +9,16 @@ from src.providers.consensus.typings import (
     ValidatorState,
     ValidatorStatus,
 )
-from tests.execution_requests.helpers import gen_random_pubkey, create_sample_block, gen_random_address
+from tests.execution_requests.helpers import (
+    GLOAS_HEAD_SLOT,
+    GLOAS_PARENT_SLOT,
+    gen_random_pubkey,
+    create_gloas_head_with_parent_requests,
+    create_sample_block,
+    create_validator,
+    gen_random_address,
+    random_hex,
+)
 from tests.execution_requests.stubs import TestValidator, WatcherStub
 
 
@@ -48,7 +57,7 @@ def test_consolidation_foreign_source_and_target_pubkey_from_user_withdrawal_add
     assert general_user_withdrawal_address_alert.labels.severity == 'critical'
     assert (
         general_user_withdrawal_address_alert.annotations.summary
-        == "🚨🚨🚨 Validator consolidation was requested from Withdrawal Vault source address"
+        == "**🚨🚨🚨 Validator consolidation was requested from Withdrawal Vault source address**"
     )
     assert withdrawal_address in general_user_withdrawal_address_alert.annotations.description
     assert random_source_pubkey in general_user_withdrawal_address_alert.annotations.description
@@ -119,7 +128,7 @@ def test_consolidation_foreign_source_pubkey_from_user_withdrawal_address(
     assert foreign_source_alert.labels.severity == 'critical'
     assert (
         foreign_source_alert.annotations.summary
-        == "🚨🚨🚨 Validator consolidation was requested for foreign source validator from Withdrawal Vault address"
+        == "**🚨🚨🚨 Validator consolidation was requested for foreign source validator from Withdrawal Vault address**"
     )
     assert withdrawal_address in foreign_source_alert.annotations.description
     assert random_source_pubkey in foreign_source_alert.annotations.description
@@ -170,7 +179,7 @@ def test_consolidation_foreign_target_pubkey_from_user_withdrawal_address(
     assert foreign_target_alert.labels.severity == 'critical'
     assert (
         foreign_target_alert.annotations.summary
-        == "🚨🚨🚨 Validator consolidation was requested from Withdrawal Vault address to foreign target validator"
+        == "**🚨🚨🚨 Validator consolidation was requested from Withdrawal Vault address to foreign target validator**"
     )
     assert withdrawal_address in foreign_target_alert.annotations.description
     assert user_validator_1.pubkey in foreign_target_alert.annotations.description
@@ -204,7 +213,7 @@ def test_consolidation_foreign_withdrawal_address_user_source_pubkey(
     assert alert.labels.severity == 'info'
     assert (
         alert.annotations.summary
-        == "⚠️⚠️⚠️ Consolidation was requested for our validators (not from Withdrawal Vault address)"
+        == "**⚠️⚠️⚠️ Consolidation was requested for our validators (not from Withdrawal Vault address)**"
     )
     assert random_source_address in alert.annotations.description
     assert user_validator_1.pubkey in alert.annotations.description
@@ -238,12 +247,184 @@ def test_consolidation_foreign_withdrawal_address_user_target_pubkey(
     assert alert.labels.severity == 'info'
     assert (
         alert.annotations.summary
-        == "⚠️⚠️⚠️ Someone attempts to consolidate their validators to our validators (not from Withdrawal Vault address)"
+        == "**⚠️⚠️⚠️ Someone attempts to consolidate their validators to our validators (not from Withdrawal Vault address)**"
     )
     assert random_source_address in alert.annotations.description
     assert random_source_pubkey in alert.annotations.description
     assert user_validator_2.pubkey in alert.annotations.description
     assert block.message.slot in alert.annotations.description
+
+
+def test_gloas_alerts_are_built_from_the_requests_of_the_parent_payload(watcher: WatcherStub, withdrawal_address: str):
+    """After Glamsterdam (EIP-7732) the same requests must produce the same alerts"""
+    random_source_pubkey = gen_random_pubkey()
+    random_target_pubkey = gen_random_pubkey()
+
+    head = create_gloas_head_with_parent_requests(
+        watcher,
+        consolidations=[
+            ConsolidationRequest(
+                source_address=withdrawal_address,
+                source_pubkey=random_source_pubkey,
+                target_pubkey=random_target_pubkey,
+            )
+        ],
+    )
+    handler = ConsolidationHandler()
+
+    task = handler.handle(watcher, head)
+    task.result()
+
+    alert_names = [alert.labels.alertname for alert in watcher.alertmanager.sent_alerts]
+    assert any(name.startswith('HeadWatcherConsolidationSourceWithdrawalAddress') for name in alert_names)
+    assert any(
+        name.startswith('HeadWatcherConsolidationUserWithdrawalAddressForeignSourcePubkey') for name in alert_names
+    )
+    assert any(
+        name.startswith('HeadWatcherConsolidationUserWithdrawalAddressForeignTargetPubkey') for name in alert_names
+    )
+
+    description = watcher.alertmanager.sent_alerts[0].annotations.description
+    assert withdrawal_address in description
+    assert random_source_pubkey in description
+    assert random_target_pubkey in description
+    # The request was published in the parent slot and applied at the head slot, both are shown
+    assert f'Slot: [{GLOAS_PARENT_SLOT}]' in description
+    assert f'applied at [{GLOAS_HEAD_SLOT}]' in description
+
+
+def test_gloas_validator_state_is_read_at_the_state_the_requests_were_applied_to(
+    user_validator_1: TestValidator, user_validator_2: TestValidator, watcher: WatcherStub, withdrawal_address: str
+):
+    """
+    A consolidation moves its source to `active_exiting` and gets queued only when it is applied,
+    which happens one block after it was published, so the state to ask is the one left behind by
+    the head. Reading the state of the parent instead would report every accepted consolidation as
+    invalid and rejected.
+    """
+    head = create_gloas_head_with_parent_requests(
+        watcher,
+        consolidations=[
+            ConsolidationRequest(
+                source_address=withdrawal_address,
+                source_pubkey=user_validator_1.pubkey,
+                target_pubkey=user_validator_2.pubkey,
+            )
+        ],
+    )
+
+    watcher.consensus.get_validators = MagicMock(
+        return_value=[
+            create_validator('1', user_validator_1.pubkey, ValidatorStatus.ACTIVE_EXITING),
+            create_validator('2', user_validator_2.pubkey, ValidatorStatus.ACTIVE_ONGOING),
+        ]
+    )
+    watcher.consensus.get_pending_consolidations = MagicMock(
+        return_value=[PendingConsolidation(source_index='1', target_index='2')]
+    )
+
+    handler = ConsolidationHandler()
+
+    task = handler.handle(watcher, head)
+    task.result()
+
+    assert watcher.consensus.get_validators.call_args.args[0] == head.message.state_root
+    assert watcher.consensus.get_pending_consolidations.call_args.args[0] == head.message.state_root
+
+    alert_names = [alert.labels.alertname for alert in watcher.alertmanager.sent_alerts]
+    assert not any(name.startswith('HeadWatcherConsolidationInvalidStatus') for name in alert_names)
+    assert not any(name.startswith('HeadWatcherConsolidationCLRejected') for name in alert_names)
+
+
+def test_gloas_vebo_lookup_uses_the_el_block_number_the_state_has(
+    user_validator_1: TestValidator,
+    user_validator_2: TestValidator,
+    watcher: WatcherStub,
+    withdrawal_address: str,
+    monkeypatch,
+):
+    """The payload the state already has is named by the parent block hash of the bid of the head"""
+    head = create_gloas_head_with_parent_requests(
+        watcher,
+        consolidations=[
+            ConsolidationRequest(
+                source_address=withdrawal_address,
+                source_pubkey=user_validator_1.pubkey,
+                target_pubkey=user_validator_2.pubkey,
+            )
+        ],
+    )
+
+    watcher.consensus.get_validators = MagicMock(
+        return_value=[
+            create_validator('1', user_validator_1.pubkey, ValidatorStatus.ACTIVE_EXITING),
+            create_validator('2', user_validator_2.pubkey, ValidatorStatus.ACTIVE_ONGOING),
+        ]
+    )
+    watcher.consensus.get_pending_consolidations = MagicMock(
+        return_value=[PendingConsolidation(source_index='1', target_index='2')]
+    )
+    watcher.execution = MagicMock()
+    watcher.execution.eth.get_block = MagicMock(return_value=MagicMock(number=31))
+
+    lookup = MagicMock(side_effect=lambda _watcher, _el_block_number, exits_info: exits_info)
+    monkeypatch.setattr('src.handlers.consolidation.get_last_requested_validator_exit_indexes', lookup)
+
+    handler = ConsolidationHandler()
+
+    task = handler.handle(watcher, head)
+    task.result()
+
+    assert lookup.call_args.args[1] == 31
+    assert (
+        watcher.execution.eth.get_block.call_args.args[0]
+        == head.message.body.signed_execution_payload_bid.message.parent_block_hash
+    )
+
+
+def test_gloas_not_revealed_parent_payload_produces_no_alerts(watcher: WatcherStub, withdrawal_address: str):
+    """The head is built on the branch without the parent payload, so its requests were not applied"""
+    head = create_gloas_head_with_parent_requests(
+        watcher,
+        consolidations=[
+            ConsolidationRequest(
+                source_address=withdrawal_address,
+                source_pubkey=gen_random_pubkey(),
+                target_pubkey=gen_random_pubkey(),
+            )
+        ],
+    )
+    head.message.body.signed_execution_payload_bid.message.parent_block_hash = random_hex(32)
+
+    handler = ConsolidationHandler()
+
+    task = handler.handle(watcher, head)
+    task.result()
+
+    assert len(watcher.alertmanager.sent_alerts) == 0
+
+
+def test_gloas_alerts_survive_a_parent_block_that_can_not_be_read(watcher: WatcherStub, withdrawal_address: str):
+    """The requests are in the head block itself, so a failed lookup of the parent costs the slot only"""
+    head = create_gloas_head_with_parent_requests(
+        watcher,
+        consolidations=[
+            ConsolidationRequest(
+                source_address=withdrawal_address,
+                source_pubkey=gen_random_pubkey(),
+                target_pubkey=gen_random_pubkey(),
+            )
+        ],
+    )
+    watcher.consensus.get_block_details = MagicMock(side_effect=ConnectionError('boom'))
+
+    handler = ConsolidationHandler()
+
+    task = handler.handle(watcher, head)
+    task.result()
+
+    alert_names = [alert.labels.alertname for alert in watcher.alertmanager.sent_alerts]
+    assert any(name.startswith('HeadWatcherConsolidationSourceWithdrawalAddress') for name in alert_names)
 
 
 def test_absence_of_alerts_on_foreign_validators(watcher: WatcherStub):
@@ -293,8 +474,8 @@ def test_over_deposit_consolidation(
     )
     source_validator = Validator(
         index='1',
-        balance='1024000000001',
-        status=ValidatorStatus.ACTIVE_ONGOING,
+        balance='1025000000001',
+        status=ValidatorStatus.ACTIVE_EXITING,
         validator=source_validator_state,
     )
 
@@ -352,7 +533,7 @@ def test_over_deposit_consolidation(
     assert over_deposit_consolidation_alert.labels.severity == 'critical'
     assert (
         over_deposit_consolidation_alert.annotations.summary
-        == "⚠️⚠️⚠️ Total balance of source and target validators during consolidation is greater than 2048 ETH"
+        == "**⚠️⚠️⚠️ Total balance of source and target validators during consolidation is greater than 2049 ETH**"
     )
     assert withdrawal_address in over_deposit_consolidation_alert.annotations.description
     assert source_validator.index in over_deposit_consolidation_alert.annotations.description
@@ -374,7 +555,7 @@ def test_over_deposit_consolidation(
     assert rejected_consolidation_alert is None
 
 
-def test_exiting_source_consolidation(
+def test_invalid_source_consolidation_status(
     user_validator_1: TestValidator, user_validator_2: TestValidator, watcher: WatcherStub, withdrawal_address: str
 ):
     block = create_sample_block(
@@ -400,7 +581,7 @@ def test_exiting_source_consolidation(
     source_validator = Validator(
         index='1',
         balance='32000000000',
-        status=ValidatorStatus.ACTIVE_EXITING,
+        status=ValidatorStatus.PENDING_INITIALIZED,
         validator=source_validator_state,
     )
 
@@ -452,7 +633,8 @@ def test_exiting_source_consolidation(
     assert invalid_status_alert is not None
     assert invalid_status_alert.labels.severity == 'critical'
     assert (
-        invalid_status_alert.annotations.summary == "⚠️⚠️⚠️ Attempt to consolidate validators whose status is not active"
+        invalid_status_alert.annotations.summary
+        == "**⚠️⚠️⚠️ Attempt to consolidate validators in unexpected status (source must be active_exiting, target must be active_ongoing)**"
     )
     assert withdrawal_address in invalid_status_alert.annotations.description
     assert source_validator.index in invalid_status_alert.annotations.description
@@ -476,7 +658,7 @@ def test_exiting_source_consolidation(
     assert rejected_consolidation_alert is not None
 
 
-def test_exiting_target_consolidation(
+def test_invalid_target_consolidation_status(
     user_validator_1: TestValidator, user_validator_2: TestValidator, watcher: WatcherStub, withdrawal_address: str
 ):
     block = create_sample_block(
@@ -502,7 +684,7 @@ def test_exiting_target_consolidation(
     source_validator = Validator(
         index='1',
         balance='32000000000',
-        status=ValidatorStatus.ACTIVE_ONGOING,
+        status=ValidatorStatus.ACTIVE_EXITING,
         validator=source_validator_state,
     )
 
@@ -554,7 +736,8 @@ def test_exiting_target_consolidation(
     assert invalid_status_alert is not None
     assert invalid_status_alert.labels.severity == 'critical'
     assert (
-        invalid_status_alert.annotations.summary == "⚠️⚠️⚠️ Attempt to consolidate validators whose status is not active"
+        invalid_status_alert.annotations.summary
+        == "**⚠️⚠️⚠️ Attempt to consolidate validators in unexpected status (source must be active_exiting, target must be active_ongoing)**"
     )
     assert withdrawal_address in invalid_status_alert.annotations.description
     assert source_validator.index in invalid_status_alert.annotations.description
@@ -656,7 +839,8 @@ def test_slashed_source_consolidation(
     assert invalid_status_alert is not None
     assert invalid_status_alert.labels.severity == 'critical'
     assert (
-        invalid_status_alert.annotations.summary == "⚠️⚠️⚠️ Attempt to consolidate validators whose status is not active"
+        invalid_status_alert.annotations.summary
+        == "**⚠️⚠️⚠️ Attempt to consolidate validators in unexpected status (source must be active_exiting, target must be active_ongoing)**"
     )
     assert withdrawal_address in invalid_status_alert.annotations.description
     assert source_validator.index in invalid_status_alert.annotations.description
@@ -758,7 +942,8 @@ def test_slashed_target_consolidation(
     assert invalid_status_alert is not None
     assert invalid_status_alert.labels.severity == 'critical'
     assert (
-        invalid_status_alert.annotations.summary == "⚠️⚠️⚠️ Attempt to consolidate validators whose status is not active"
+        invalid_status_alert.annotations.summary
+        == "**⚠️⚠️⚠️ Attempt to consolidate validators in unexpected status (source must be active_exiting, target must be active_ongoing)**"
     )
     assert withdrawal_address in invalid_status_alert.annotations.description
     assert source_validator.index in invalid_status_alert.annotations.description
@@ -808,7 +993,7 @@ def test_rejected_consolidation(
     source_validator = Validator(
         index='1',
         balance='32000000000',
-        status=ValidatorStatus.ACTIVE_EXITING,
+        status=ValidatorStatus.PENDING_INITIALIZED,
         validator=source_validator_state,
     )
 
@@ -869,14 +1054,14 @@ def test_rejected_consolidation(
     )
     assert rejected_consolidation_alert is not None
     assert rejected_consolidation_alert.labels.severity == 'critical'
-    assert rejected_consolidation_alert.annotations.summary == "🚨🚨🚨 Validator consolidation was rejected on CL"
+    assert rejected_consolidation_alert.annotations.summary == "**🚨🚨🚨 Validator consolidation was rejected on CL**"
     assert withdrawal_address in rejected_consolidation_alert.annotations.description
     assert user_validator_1.pubkey in rejected_consolidation_alert.annotations.description
     assert user_validator_2.pubkey in rejected_consolidation_alert.annotations.description
     assert block.message.slot in rejected_consolidation_alert.annotations.description
 
 
-def no_rejected_consolidation_alert_for_accepted_consolidations(
+def test_no_rejected_consolidation_alert_for_accepted_consolidations(
     user_validator_1: TestValidator, user_validator_2: TestValidator, watcher: WatcherStub, withdrawal_address: str
 ):
     block = create_sample_block(
@@ -902,7 +1087,7 @@ def no_rejected_consolidation_alert_for_accepted_consolidations(
     source_validator = Validator(
         index='1',
         balance='32000000000',
-        status=ValidatorStatus.ACTIVE_ONGOING,
+        status=ValidatorStatus.ACTIVE_EXITING,
         validator=source_validator_state,
     )
 
@@ -985,7 +1170,7 @@ def test_consolidation_for_source_requested_to_exit_by_vebo(
     source_validator = Validator(
         index='1',
         balance='32000000000',
-        status=ValidatorStatus.ACTIVE_ONGOING,
+        status=ValidatorStatus.ACTIVE_EXITING,
         validator=source_validator_state,
     )
 
@@ -1045,7 +1230,7 @@ def test_consolidation_for_source_requested_to_exit_by_vebo(
     assert requested_to_exit_consolidation_alert.labels.severity == 'critical'
     assert (
         requested_to_exit_consolidation_alert.annotations.summary
-        == "⚠️⚠️⚠️ Attempt to consolidate validators that were requested to exit by VEBO"
+        == "**⚠️⚠️⚠️ Attempt to consolidate validators that were requested to exit by VEBO**"
     )
     assert withdrawal_address in requested_to_exit_consolidation_alert.annotations.description
     assert source_validator.index in requested_to_exit_consolidation_alert.annotations.description
@@ -1080,7 +1265,7 @@ def test_consolidation_for_target_requested_to_exit_by_vebo(
     source_validator = Validator(
         index='1',
         balance='32000000000',
-        status=ValidatorStatus.ACTIVE_ONGOING,
+        status=ValidatorStatus.ACTIVE_EXITING,
         validator=source_validator_state,
     )
 
@@ -1140,7 +1325,7 @@ def test_consolidation_for_target_requested_to_exit_by_vebo(
     assert requested_to_exit_consolidation_alert.labels.severity == 'critical'
     assert (
         requested_to_exit_consolidation_alert.annotations.summary
-        == "⚠️⚠️⚠️ Attempt to consolidate validators that were requested to exit by VEBO"
+        == "**⚠️⚠️⚠️ Attempt to consolidate validators that were requested to exit by VEBO**"
     )
     assert withdrawal_address in requested_to_exit_consolidation_alert.annotations.description
     assert source_validator.index in requested_to_exit_consolidation_alert.annotations.description
@@ -1179,7 +1364,7 @@ def test_group_similar_alerts(user_validator_1: TestValidator, watcher: WatcherS
     assert alert.labels.severity == 'info'
     assert (
         alert.annotations.summary
-        == "⚠️⚠️⚠️ Consolidation was requested for our validators (not from Withdrawal Vault address)"
+        == "**⚠️⚠️⚠️ Consolidation was requested for our validators (not from Withdrawal Vault address)**"
     )
     assert random_source_address in alert.annotations.description
     assert user_validator_1.pubkey in alert.annotations.description

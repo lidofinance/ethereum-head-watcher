@@ -1,7 +1,13 @@
 from src.handlers.el_triggered_exit import ElTriggeredExitHandler
 from src.keys_source.base_source import NamedKey
 from src.providers.consensus.typings import WithdrawalRequest
-from tests.execution_requests.helpers import create_sample_block, gen_random_address
+from tests.execution_requests.helpers import (
+    GLOAS_HEAD_SLOT,
+    GLOAS_PARENT_SLOT,
+    create_gloas_head_with_parent_requests,
+    create_sample_block,
+    gen_random_address,
+)
 from tests.execution_requests.stubs import WatcherStub, TestValidator
 
 
@@ -26,7 +32,7 @@ def test_user_validator_full_withdrawal_from_valid_source_triggers_info_alert(
     alert = watcher.alertmanager.sent_alerts[0]
     assert alert.labels.alertname.startswith('HeadWatcherFullELWithdrawalObserved')
     assert alert.labels.severity == 'info'
-    assert alert.annotations.summary == "⚠️ Full withdrawal (exit) requested for our validator(s)"
+    assert alert.annotations.summary == "**⚠️ Full withdrawal (exit) requested for our validator(s)**"
     assert user_validator_1.pubkey in alert.annotations.description
     assert withdrawal_address in alert.annotations.description
     assert '0' in alert.annotations.description
@@ -51,7 +57,10 @@ def test_user_validator_full_withdrawal_unknown_source_triggers_alert(
     alert = watcher.alertmanager.sent_alerts[0]
     assert alert.labels.alertname.startswith('HeadWatcherELRequestFromUnknownSourceForOurValidators')
     assert alert.labels.severity == 'info'
-    assert alert.annotations.summary == "⚠️ Withdrawal request from unknown source address for our validator(s) observed"
+    assert (
+        alert.annotations.summary
+        == "**⚠️ Withdrawal request from unknown source address for our validator(s) observed**"
+    )
     assert user_validator_1.pubkey in alert.annotations.description
     assert random_address in alert.annotations.description
     assert '0' in alert.annotations.description
@@ -75,7 +84,7 @@ def test_user_validator_partial_withdrawal_from_valid_source(
     alert = watcher.alertmanager.sent_alerts[0]
     assert alert.labels.alertname.startswith('HeadWatcherPartialELWithdrawalObserved')
     assert alert.labels.severity == 'critical'
-    assert alert.annotations.summary == "🚨 Partial withdrawal observed for our validator(s) (unsupported)"
+    assert alert.annotations.summary == "**🚨 Partial withdrawal observed for our validator(s) (unsupported)**"
     assert user_validator_1.pubkey in alert.annotations.description
     assert withdrawal_address in alert.annotations.description
     assert '32' in alert.annotations.description
@@ -114,7 +123,8 @@ def test_from_user_withdrawal_address_for_foreign_validator_triggers_alert(
     assert alert.labels.alertname.startswith('HeadWatcherELRequestFromOurSourceForForeignValidators')
     assert alert.labels.severity == 'critical'
     assert (
-        alert.annotations.summary == "🚨️ Withdrawal request from our source address for non-user validator(s) observed"
+        alert.annotations.summary
+        == "**🚨️ Withdrawal request from our source address for non-user validator(s) observed**"
     )
     assert validator.pubkey in alert.annotations.description
     assert withdrawal_address in alert.annotations.description
@@ -130,6 +140,32 @@ def test_no_withdrawals_produce_no_alerts(watcher: WatcherStub):
     task.result()
 
     assert len(watcher.alertmanager.sent_alerts) == 0
+
+
+def test_gloas_alerts_are_built_from_the_requests_of_the_parent_payload(
+    user_validator_1: TestValidator, watcher: WatcherStub, withdrawal_address: str
+):
+    """After Glamsterdam (EIP-7732) the same requests must produce the same alerts"""
+    handler = ElTriggeredExitHandler()
+    head = create_gloas_head_with_parent_requests(
+        watcher,
+        withdrawals=[
+            WithdrawalRequest(source_address=withdrawal_address, validator_pubkey=user_validator_1.pubkey, amount='0')
+        ],
+    )
+
+    task = handler.handle(watcher, head)
+    task.result()
+
+    assert len(watcher.alertmanager.sent_alerts) == 1
+    alert = watcher.alertmanager.sent_alerts[0]
+    assert alert.labels.alertname.startswith('HeadWatcherFullELWithdrawalObserved')
+    assert alert.annotations.summary == "**⚠️ Full withdrawal (exit) requested for our validator(s)**"
+    assert user_validator_1.pubkey in alert.annotations.description
+    assert withdrawal_address in alert.annotations.description
+    # The request was published in the parent slot and applied at the head slot, both are shown
+    assert f'Slot: [{GLOAS_PARENT_SLOT}]' in alert.annotations.description
+    assert f'applied at [{GLOAS_HEAD_SLOT}]' in alert.annotations.description
 
 
 def test_absense_of_alerts_for_foreign_validator():
@@ -202,7 +238,7 @@ def test_group_similar_partial_withdrawal_alerts():
     alert = watcher.alertmanager.sent_alerts[0]
     assert alert.labels.alertname.startswith('HeadWatcherPartialELWithdrawalObserved')
     assert alert.labels.severity == 'critical'
-    assert alert.annotations.summary == "🚨 Partial withdrawal observed for our validator(s) (unsupported)"
+    assert alert.annotations.summary == "**🚨 Partial withdrawal observed for our validator(s) (unsupported)**"
     assert validator1.pubkey in alert.annotations.description
     assert validator2.pubkey in alert.annotations.description
     assert 'test operator 1' in alert.annotations.description
