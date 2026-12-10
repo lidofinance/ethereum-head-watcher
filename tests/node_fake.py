@@ -63,6 +63,10 @@ class BeaconNodeFake:
         self.chain_id = chain_id
         self.requests: Counter = Counter()
         self.user_agents: list[str] = []
+        # Every id list the incremental refresh asked for, in order, so a test can see the windows it walked.
+        self.validator_id_batches: list[list[str]] = []
+        # A node that answers postStateValidators with the whole registry whatever ids were asked for.
+        self.ignore_validator_id_filter = False
         self._server = ThreadingHTTPServer(('127.0.0.1', 0), self._handler_class())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -82,6 +86,7 @@ class BeaconNodeFake:
     def reset_counts(self):
         self.requests.clear()
         self.user_agents.clear()
+        self.validator_id_batches.clear()
 
     def _handler_class(self):
         fake = self
@@ -90,6 +95,17 @@ class BeaconNodeFake:
             def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler's spelling
                 fake.user_agents.append(self.headers.get('User-Agent', ''))
                 payload = fake.respond_to(urlparse(self.path).path)
+                if payload is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                send_json(self, payload)
+
+            def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler's spelling
+                fake.user_agents.append(self.headers.get('User-Agent', ''))
+                length = int(self.headers.get('Content-Length', 0))
+                body = json.loads(self.rfile.read(length) or b'{}')
+                payload = fake.respond_to_post(urlparse(self.path).path, body)
                 if payload is None:
                     self.send_response(404)
                     self.end_headers()
@@ -134,6 +150,21 @@ class BeaconNodeFake:
         if path.startswith('/eth/v1/beacon/states/') and path.endswith('/validators'):
             self.requests['states/{state}/validators'] += 1
             return {'execution_optimistic': False, 'data': [self._validator(i, k) for i, k in self.validators.items()]}
+        return None
+
+    def respond_to_post(self, path: str, body: dict):
+        if path.startswith('/eth/v1/beacon/states/') and path.endswith('/validators'):
+            # Counted apart from the GET stream: which of the two the watcher reached for is the whole
+            # question for the incremental refresh.
+            self.requests['POST states/{state}/validators'] += 1
+            ids = [str(i) for i in body.get('ids', [])]
+            self.validator_id_batches.append(ids)
+            if self.ignore_validator_id_filter:
+                selected = self.validators.items()
+            else:
+                wanted = set(ids)
+                selected = [(i, k) for i, k in self.validators.items() if i in wanted]
+            return {'execution_optimistic': False, 'data': [self._validator(i, k) for i, k in selected]}
         return None
 
     def _slot_from(self, identifier: str) -> int:
