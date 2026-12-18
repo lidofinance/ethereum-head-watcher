@@ -21,6 +21,8 @@ venv
 *.log
 
 tests
+stubs
+vendor
 docker-compose.yml
 docker/alertmanager
 docker/alertmanager-discord

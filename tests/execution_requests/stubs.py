@@ -36,6 +36,8 @@ class ConsensusClientStub:
     def __init__(self):
         self.get_validators = MagicMock(return_value=[])
         self.get_pending_consolidations = MagicMock(return_value=[])
+        self.get_pending_deposits = MagicMock(return_value=[])
+        self.post_validators_by_ids = MagicMock(return_value=[])
         self.get_block_details = MagicMock(return_value=None)
 
 
@@ -48,6 +50,7 @@ class WatcherStub:
     keys_source: BaseSource
     handled_blocks: list
     execution: object
+    genesis_fork_version: bytes
 
     def __init__(
         self,
@@ -64,6 +67,7 @@ class WatcherStub:
         self.keys_source = keys_source or {}
         self.handled_blocks = []
         self.execution = None
+        self.genesis_fork_version = bytes(4)
 
     def execution_requests(self, head: FullBlockInfo) -> ExecutionRequestsContext:
         """Resolved the same way the real watcher does, so handler tests cover the resolution too"""

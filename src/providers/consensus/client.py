@@ -1,6 +1,8 @@
 from http import HTTPStatus
 from typing import Callable, Literal, Union
 
+import json_stream.requests
+from json_stream import to_standard_types
 from json_stream.base import TransientStreamingJSONList
 from requests import Response
 from urllib3 import Retry
@@ -15,6 +17,7 @@ from src.providers.consensus.typings import (
     BlockRootResponse,
     GenesisResponse,
     PendingConsolidation,
+    PendingDeposit,
     Validator,
 )
 from src.providers.http_provider import HTTPProvider, NotOkResponse
@@ -52,6 +55,7 @@ class ConsensusClient(HTTPProvider):
     API_GET_BLOCK_DETAILS = 'eth/v2/beacon/blocks/{}'
     API_GET_VALIDATORS = 'eth/v1/beacon/states/{}/validators'
     API_GET_PENDING_CONSOLIDATIONS = 'eth/v1/beacon/states/{}/pending_consolidations'
+    API_GET_PENDING_DEPOSITS = 'eth/v1/beacon/states/{}/pending_deposits'
     API_GET_SPEC = 'eth/v1/config/spec'
     API_GET_GENESIS = 'eth/v1/beacon/genesis'
     API_GET_EVENTS = 'eth/v1/events'
@@ -183,6 +187,30 @@ class ConsensusClient(HTTPProvider):
         if not isinstance(data, list):
             raise ValueError("Expected list response from getPendingConsolidations")
         return list(PendingConsolidation.from_response(**item) for item in data)
+
+    def get_pending_deposits(
+        self, state_id: Union[SlotNumber, BlockRoot, LiteralState], pubkeys: set[str]
+    ) -> list[PendingDeposit]:
+        """
+        Spec: https://ethereum.github.io/beacon-APIs/#/Beacon/getPendingDeposits
+
+        Entries of the given pubkeys only, in queue order. The queue is streamed: on mainnet it can hold
+        hundreds of thousands of entries, and the endpoint has no filter.
+        """
+        stream = self.get_stream(
+            self.API_GET_PENDING_DEPOSITS,
+            path_params=(state_id,),
+            force_raise=self.__raise_last_missed_slot_error,
+            timeout=30,
+        )
+        wanted = {pubkey.lower() for pubkey in pubkeys}
+        entries = []
+        with stream:
+            for item in json_stream.requests.load(stream)['data']:
+                entry = to_standard_types(item)
+                if entry['pubkey'].lower() in wanted:
+                    entries.append(PendingDeposit.from_response(**entry))
+        return entries
 
     def get_validators_stream(self, slot_number: SlotNumber | LiteralState) -> Response:
         """Spec: https://ethereum.github.io/beacon-APIs/#/Beacon/getStateValidators"""

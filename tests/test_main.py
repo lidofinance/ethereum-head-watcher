@@ -5,6 +5,7 @@ import pytest
 
 from src.alerts.common import CommonAlert
 from src.handlers.consolidation import ConsolidationHandler
+from src.handlers.deposit import DepositHandler
 from src.handlers.el_triggered_exit import ElTriggeredExitHandler
 from src.handlers.exit import ExitsHandler
 from src.handlers.fork import ForkHandler
@@ -118,6 +119,7 @@ def test_build_handlers_defaults_to_all_handlers():
         ExitsHandler,
         ConsolidationHandler,
         ElTriggeredExitHandler,
+        DepositHandler,
     ]
 
 

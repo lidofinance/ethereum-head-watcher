@@ -10,6 +10,29 @@ Currently it supports:
  - new slashing events
  - unexpected exit events
  - forking events
+ - consolidation and withdrawal requests (EIP-7251, EIP-7002) related to Lido validators or the Withdrawal Vault
+ - deposits to the Lido withdrawal credentials that do not end up on a validator with them (see below)
+
+## Deposit checks
+
+The `deposit` handler takes every deposit request applied at the head whose withdrawal credentials are `0x01` or `0x02`
+credentials of one of the valid withdrawal addresses, and checks which credentials the key actually ended up with. The
+consensus layer takes them from the first deposit of the key with a valid signature and turns every later deposit into a
+top-up, so the history is read from the beacon state the deposit was applied to: the validator registry, and the pending
+deposits queue for a key that has no validator yet. A deposit of the key that comes before the first valid one is dropped
+by the consensus layer: it is ignored when it is someone else's and is the `InvalidSignature` alert when it is ours. Keys API is not involved in the decision; it only adds the
+operator name to the alert.
+
+| Alert                                              | Severity | When                                                                                          |
+|----------------------------------------------------|----------|-----------------------------------------------------------------------------------------------|
+| `HeadWatcherDepositFrontRun`                       | critical | the validator of the key has foreign withdrawal credentials: the deposit tops it up           |
+| `HeadWatcherDepositInvalidSignature`               | critical | the deposit has an invalid signature and no valid deposit of the key precedes it: ETH is lost |
+| `HeadWatcherDepositWrongWithdrawalCredentialsType` | high     | the validator has our withdrawal credentials, but of the other type (`0x01` vs `0x02`)        |
+
+The handler needs the consensus layer and the withdrawal addresses: `VALID_WITHDRAWAL_ADDRESSES`, or, when it is empty,
+the Withdrawal Vault from the Lido Locator (`KEYS_SOURCE=keys_api` with an execution layer). With neither it logs a
+warning once and checks nothing. Signatures are verified with [blst](https://github.com/supranational/blst), built from
+the `vendor/blst` submodule (see below).
 
 ## Run via docker to monitor Lido validators
 
@@ -19,8 +42,10 @@ Currently it supports:
 ## Run via local python (for development)
 
 1. Copy `.env.example` to `.env` and fill it with your values
-2. `poetry install`
-3. `poetry run python -m src.main`
+2. `git submodule update --init`
+3. `poetry install`
+4. `poetry run sh scripts/build_blst.sh` (needs `swig` and a C++ compiler) — builds the blst bindings into the venv
+5. `poetry run python -m src.main`
 
 ## Run with keys file to monitor your custom validators
 
@@ -74,7 +99,7 @@ in an error or a response body (`api_key`, `password`, `client_secret` and the l
 * **Required:** false
 * **Default:** false
 ---
-`ENABLED_HANDLERS` - Comma-separated list of configurable handlers enabled for this instance. Available handlers: `slashing`, `exits`, `consolidation`, `el_triggered_exit`. Chain reorganization monitoring is always enabled
+`ENABLED_HANDLERS` - Comma-separated list of configurable handlers enabled for this instance. Available handlers: `slashing`, `exits`, `consolidation`, `el_triggered_exit`, `deposit`. Chain reorganization monitoring is always enabled
 * **Required:** false
 * **Default:** all available handlers
 ---
@@ -196,7 +221,9 @@ in an error or a response body (`api_key`, `password`, `client_secret` and the l
 * **Default:** 1
 ---
 `VALID_WITHDRAWAL_ADDRESSES` - A comma-separated list of addresses. Triggers a critical alert if a monitored
-execution_request contains a source_address matching any of these addresses.
+execution_request contains a source_address matching any of these addresses. Deposits to `0x01`/`0x02` withdrawal
+credentials of these addresses are checked by the `deposit` handler. If empty, the Withdrawal Vault address is taken
+from the Lido Locator when an execution layer is configured.
 * **Required:** false
 * **Default:** []
 ---

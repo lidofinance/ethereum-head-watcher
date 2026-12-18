@@ -6,6 +6,7 @@ from typing import Optional
 from src.providers.consensus.typings import (
     BlockDetailsResponse,
     ConsolidationRequest,
+    DepositRequest,
     ExecutionRequests,
     FullBlockInfo,
     WithdrawalRequest,
@@ -59,6 +60,10 @@ class ExecutionRequestsContext:
     @property
     def withdrawals(self) -> list[WithdrawalRequest]:
         return self.requests.withdrawals if self.requests else []
+
+    @property
+    def deposits(self) -> list[DepositRequest]:
+        return self.requests.deposits if self.requests else []
 
 
 def resolve_execution_requests(watcher, head: FullBlockInfo) -> ExecutionRequestsContext:
