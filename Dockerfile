@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM python:3.11.18-slim-trixie AS builder
 
 ENV PYTHONUNBUFFERED=1 \
@@ -10,12 +11,22 @@ ENV PYTHONUNBUFFERED=1 \
     POETRY_VERSION=1.3.2 \
     VENV_PATH="/.venv"
 
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends swig=4.3.0-1 g++=4:14.2.0-1 \
+ && rm -rf /var/lib/apt/lists/*
+
 RUN pip install --no-cache-dir "poetry==$POETRY_VERSION"
 
 WORKDIR /
 # Manifests before the source, so a code change does not re-resolve the dependencies.
 COPY pyproject.toml poetry.lock ./
 RUN poetry install --only main --no-root
+
+# blst comes from the commit of the vendor/blst submodule (v0.3.17): a build context has no submodule content.
+# tests/test_blst_source.py keeps the two in sync.
+ADD https://github.com/supranational/blst.git#54e6e55674722fc2797ebb4bbb71b26d881eb4b8 vendor/blst
+COPY scripts/build_blst.sh scripts/build_blst.sh
+RUN PATH="$VENV_PATH/bin:$PATH" sh scripts/build_blst.sh
 
 
 FROM python:3.11.18-slim-trixie AS production

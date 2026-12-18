@@ -67,6 +67,10 @@ class BeaconNodeFake:
         self.validator_id_batches: list[list[str]] = []
         # A node that answers postStateValidators with the whole registry whatever ids were asked for.
         self.ignore_validator_id_filter = False
+        # The pending deposits queue, served as is.
+        self.pending_deposits: list[dict] = []
+        # pubkey -> withdrawal credentials; zero credentials for any other validator.
+        self.withdrawal_credentials: dict[str, str] = {}
         self._server = ThreadingHTTPServer(('127.0.0.1', 0), self._handler_class())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -117,7 +121,7 @@ class BeaconNodeFake:
 
         return Handler
 
-    def respond_to(self, path: str):
+    def respond_to(self, path: str):  # pylint: disable=too-many-return-statements
         # Counted by endpoint shape rather than by full path: what matters for a budget is how many
         # header reads a day, not which slot each one was for.
         if path == '/eth/v1/beacon/genesis':
@@ -147,6 +151,9 @@ class BeaconNodeFake:
             self.requests['blocks/{root}'] += 1
             slot = self._slot_from(path.rsplit('/', 1)[1])
             return {'version': 'electra', 'execution_optimistic': False, 'data': self._block(slot)}
+        if path.startswith('/eth/v1/beacon/states/') and path.endswith('/pending_deposits'):
+            self.requests['states/{state}/pending_deposits'] += 1
+            return {'execution_optimistic': False, 'finalized': False, 'data': self.pending_deposits}
         if path.startswith('/eth/v1/beacon/states/') and path.endswith('/validators'):
             self.requests['states/{state}/validators'] += 1
             return {'execution_optimistic': False, 'data': [self._validator(i, k) for i, k in self.validators.items()]}
@@ -163,7 +170,8 @@ class BeaconNodeFake:
                 selected = self.validators.items()
             else:
                 wanted = set(ids)
-                selected = [(i, k) for i, k in self.validators.items() if i in wanted]
+                # The spec takes an index or a pubkey for every id
+                selected = [(i, k) for i, k in self.validators.items() if i in wanted or k in wanted]
             return {'execution_optimistic': False, 'data': [self._validator(i, k) for i, k in selected]}
         return None
 
@@ -217,7 +225,7 @@ class BeaconNodeFake:
             'status': 'active_ongoing',
             'validator': {
                 'pubkey': pubkey,
-                'withdrawal_credentials': '0x' + '00' * 32,
+                'withdrawal_credentials': self.withdrawal_credentials.get(pubkey, '0x' + '00' * 32),
                 'effective_balance': '32000000000',
                 'slashed': False,
                 'activation_eligibility_epoch': '0',

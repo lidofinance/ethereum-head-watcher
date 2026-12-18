@@ -16,6 +16,7 @@ from src.providers.consensus.typings import (
     ValidatorStatus,
     WithdrawalRequest,
     ConsolidationRequest,
+    DepositRequest,
 )
 from src.typings import StateRoot, BlockRoot
 
@@ -36,7 +37,9 @@ def random_hex(length: int) -> str:
 
 
 def create_sample_block(
-    withdrawals: list[WithdrawalRequest] = None, consolidations: list[ConsolidationRequest] = None
+    withdrawals: list[WithdrawalRequest] = None,
+    consolidations: list[ConsolidationRequest] = None,
+    deposits: list[DepositRequest] = None,
 ) -> FullBlockInfo:
     block = FullBlockInfo(
         root=BlockRoot('0xa69fd326c1e4a84ac56a9f1e440cdb451fce8c4535e4fabd8447cda15506a8d5'),
@@ -65,11 +68,11 @@ def create_sample_block(
         ),
         signature='0x99dde0eb3eaaec71e26e7a614f7eb99c37d7a143edbd55c0b2648dc9f2e754a4e26c3f1320592c2603567cc089a68d5d12f65ec1d9940837dd0d59b05356a0bbc1c3ad51a9546ece8c1233b7398ae3cf1df27c61591bf548b065b68d69bb9450',
     )
-    if not withdrawals and not consolidations:
+    if not withdrawals and not consolidations and not deposits:
         return block
 
     execution_requests = ExecutionRequests(
-        deposits=[], withdrawals=withdrawals or [], consolidations=consolidations or []
+        deposits=deposits or [], withdrawals=withdrawals or [], consolidations=consolidations or []
     )
     block.message.body.execution_requests = execution_requests
     return block
@@ -115,6 +118,7 @@ def create_gloas_head_with_parent_requests(
     withdrawals: list[WithdrawalRequest] = None,
     consolidations: list[ConsolidationRequest] = None,
     head_slot: str = GLOAS_HEAD_SLOT,
+    deposits: list[DepositRequest] = None,
 ) -> FullBlockInfo:
     """
     Head block of the Glamsterdam (EIP-7732) shape carrying the given requests of the payload of its
@@ -131,7 +135,7 @@ def create_gloas_head_with_parent_requests(
         slot=head_slot, parent_root=parent.root, parent_payload_block_hash=parent_payload_block_hash
     )
     head.message.body.parent_execution_requests = ExecutionRequests(
-        deposits=[], withdrawals=withdrawals or [], consolidations=consolidations or []
+        deposits=deposits or [], withdrawals=withdrawals or [], consolidations=consolidations or []
     )
 
     watcher.consensus.get_block_details = MagicMock(return_value=parent)

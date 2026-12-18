@@ -6,6 +6,7 @@ from typing import Optional
 from src.providers.consensus.typings import (
     BlockDetailsResponse,
     ConsolidationRequest,
+    DepositRequest,
     ExecutionRequests,
     FullBlockInfo,
     WithdrawalRequest,
@@ -51,6 +52,8 @@ class ExecutionRequestsContext:
     state_root: StateRoot
     requests: Optional[ExecutionRequests] = None
     el_block_number: Optional[int] = None
+    # EL block the requests come from: the payload of this block up to Fulu, the one of the parent since Gloas
+    el_block_hash: Optional[str] = None
 
     @property
     def consolidations(self) -> list[ConsolidationRequest]:
@@ -59,6 +62,10 @@ class ExecutionRequestsContext:
     @property
     def withdrawals(self) -> list[WithdrawalRequest]:
         return self.requests.withdrawals if self.requests else []
+
+    @property
+    def deposits(self) -> list[DepositRequest]:
+        return self.requests.deposits if self.requests else []
 
 
 def resolve_execution_requests(watcher, head: FullBlockInfo) -> ExecutionRequestsContext:
@@ -77,6 +84,7 @@ def resolve_execution_requests(watcher, head: FullBlockInfo) -> ExecutionRequest
             state_root=head_state_root,
             requests=body.execution_requests,
             el_block_number=body.el_block_number,
+            el_block_hash=body.execution_payload.block_hash or None,
         )
 
     # Since Gloas (EIP-7732) the head block carries the requests of the payload of its parent in
@@ -98,6 +106,7 @@ def resolve_execution_requests(watcher, head: FullBlockInfo) -> ExecutionRequest
             state_root=head_state_root,
             requests=body.parent_execution_requests,
             el_block_number=_applied_el_block_number(watcher, head),
+            el_block_hash=_applied_el_block_hash(head),
         )
 
     if parent.message.body.execution_payload is not None:
@@ -134,7 +143,16 @@ def resolve_execution_requests(watcher, head: FullBlockInfo) -> ExecutionRequest
         state_root=head_state_root,
         requests=body.parent_execution_requests,
         el_block_number=_applied_el_block_number(watcher, head),
+        el_block_hash=_applied_el_block_hash(head),
     )
+
+
+def _applied_el_block_hash(head: FullBlockInfo) -> Optional[str]:
+    """Hash of the latest EL block applied to the state, see `_applied_el_block_number`"""
+    bid = head.message.body.signed_execution_payload_bid
+    if bid is None:
+        return None
+    return bid.message.parent_block_hash or None
 
 
 def _applied_el_block_number(watcher, head: FullBlockInfo) -> Optional[int]:

@@ -26,6 +26,7 @@ from src.providers.consensus.client import ConsensusClient
 from src.providers.consensus.typings import ChainReorgEvent, FullBlockInfo
 from src.providers.http_provider import NotOkResponse
 from src.utils.decorators import thread_as_daemon
+from src.utils.deposit_origin import DepositLogSources
 from src.utils.execution_requests import (
     ExecutionRequestsContext,
     resolve_execution_requests,
@@ -46,7 +47,10 @@ class Watcher:
         self.consensus: ConsensusClient = ConsensusClient(variables.CONSENSUS_CLIENT_URI)
         self.keys_source: BaseSource = keys_source
         self.alertmanager: AlertmanagerClient = AlertmanagerClient(variables.ALERTMANAGER_URI)
-        self.genesis_time: int = int(self.consensus.get_genesis().genesis_time)
+        genesis = self.consensus.get_genesis()
+        self.genesis_time: int = int(genesis.genesis_time)
+        # Deposit signatures are made over the genesis fork version, whatever fork the chain is at
+        self.genesis_fork_version: bytes = bytes.fromhex(genesis.genesis_fork_version.removeprefix('0x'))
         self.handlers: list[WatcherHandler] = handlers
         # Tasks
         self.validators_updater: Unfuture = None
@@ -299,3 +303,13 @@ class Watcher:
         if not addresses and self.execution:
             addresses = {self.execution.lido_contracts.lido_locator.functions.withdrawalVault().call().lower()}
         return addresses
+
+    @cached_property
+    def deposit_log_sources(self) -> DepositLogSources | None:
+        """Contracts whose logs tell a Lido deposit, None without an execution layer"""
+        if self.execution is None:
+            return None
+        return DepositLogSources(
+            deposit_contract=self.consensus.get_config_spec().DEPOSIT_CONTRACT_ADDRESS,
+            staking_router=self.execution.lido_contracts.lido_locator.functions.stakingRouter().call(),
+        )

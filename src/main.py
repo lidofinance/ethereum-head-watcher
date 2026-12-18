@@ -5,6 +5,7 @@ from web3.middleware import simple_cache_middleware
 
 from src import variables
 from src.handlers.consolidation import ConsolidationHandler
+from src.handlers.deposit import DepositHandler
 from src.handlers.el_triggered_exit import ElTriggeredExitHandler
 from src.handlers.exit import ExitsHandler
 from src.handlers.fork import ForkHandler
@@ -37,6 +38,7 @@ CONFIGURABLE_HANDLER_TYPES: dict[str, type[WatcherHandler]] = {
     'exits': ExitsHandler,
     'consolidation': ConsolidationHandler,
     'el_triggered_exit': ElTriggeredExitHandler,
+    'deposit': DepositHandler,
 }
 
 
