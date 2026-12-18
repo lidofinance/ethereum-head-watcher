@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM python:3.11.18-slim-trixie AS builder
 
 ENV PYTHONUNBUFFERED=1 \

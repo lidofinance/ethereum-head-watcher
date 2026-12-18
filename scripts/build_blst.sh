@@ -12,7 +12,7 @@ if [ ! -f "$BINDINGS_DIR/run.me" ]; then
     exit 1
 fi
 
-# -fPIC is passed explicitly: build.sh drops its own default flags when CFLAGS is set.
+# CFLAGS from the environment replaces the defaults of build.sh, -fPIC among them; an argument is appended either way.
 # __BLST_PORTABLE__ picks the instruction set at runtime; without it a build on a CPU with ADX
 # dies with SIGILL on one without.
 python3 "$BINDINGS_DIR/run.me" -fPIC -D__BLST_PORTABLE__
