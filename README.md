@@ -16,23 +16,32 @@ Currently it supports:
 ## Deposit checks
 
 The `deposit` handler takes every deposit request applied at the head whose withdrawal credentials are `0x01` or `0x02`
-credentials of one of the valid withdrawal addresses, and checks which credentials the key actually ended up with. The
-consensus layer takes them from the first deposit of the key with a valid signature and turns every later deposit into a
-top-up, so the history is read from the beacon state the deposit was applied to: the validator registry, and the pending
-deposits queue for a key that has no validator yet. A deposit of the key that comes before the first valid one is dropped
-by the consensus layer: it is ignored when it is someone else's and is the `InvalidSignature` alert when it is ours. Keys API is not involved in the decision; it only adds the
-operator name to the alert.
+credentials of one of the valid withdrawal addresses and that was made by Lido, and checks which credentials the key
+actually ended up with. The consensus layer takes them from the first deposit of the key with a valid signature and
+turns every later deposit into a top-up, so the history is read from the beacon state the deposit was applied to: the
+validator registry, and the pending deposits queue for a key that has no validator yet. A deposit of the key that comes
+before the first valid one is dropped by the consensus layer: it is ignored when it is someone else's and is the
+`InvalidSignature` alert when it is ours. Keys API is not involved in the decision; it only adds the operator name to
+the alert.
+
+Anyone can deposit with our withdrawal credentials, so a deposit counts as Lido's only when its transaction has a log of
+the StakingRouter (from the Lido Locator): one `eth_getLogs` by block hash for a block with such deposits. Without an
+execution layer every deposit is checked, and the alerts say the origin was not checked. When the logs can not be read
+or do not match the block, the deposits are checked as Lido's and the check is reported as failed.
 
 | Alert                                              | Severity | When                                                                                          |
 |----------------------------------------------------|----------|-----------------------------------------------------------------------------------------------|
 | `HeadWatcherDepositFrontRun`                       | critical | the validator of the key has foreign withdrawal credentials: the deposit tops it up           |
 | `HeadWatcherDepositInvalidSignature`               | critical | the deposit has an invalid signature and no valid deposit of the key precedes it: ETH is lost |
 | `HeadWatcherDepositWrongWithdrawalCredentialsType` | high     | the validator has our withdrawal credentials, but of the other type (`0x01` vs `0x02`)        |
+| `HeadWatcherDepositCheckFailed`                    | high     | a node did not answer in time or answered something that does not match the block             |
 
 The handler needs the consensus layer and the withdrawal addresses: `VALID_WITHDRAWAL_ADDRESSES`, or, when it is empty,
 the Withdrawal Vault from the Lido Locator (`KEYS_SOURCE=keys_api` with an execution layer). With neither it logs a
-warning once and checks nothing. Signatures are verified with [blst](https://github.com/supranational/blst), built from
-the `vendor/blst` submodule (see below).
+warning once and checks nothing; when the Lido Locator can not be read it logs an error and checks nothing until it can.
+`WrongWithdrawalCredentialsType` takes the expected type from the deposit itself, so a Lido deposit of the wrong type to
+a new key is not caught. Signatures are verified with [blst](https://github.com/supranational/blst), built from the
+`vendor/blst` submodule (see below).
 
 ## Run via docker to monitor Lido validators
 

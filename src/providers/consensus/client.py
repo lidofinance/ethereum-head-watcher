@@ -1,5 +1,6 @@
+import time
 from http import HTTPStatus
-from typing import Callable, Literal, Union
+from typing import Callable, Literal, Optional, Union
 
 import json_stream.requests
 from json_stream import to_standard_types
@@ -32,6 +33,11 @@ logger = logging.getLogger(__name__)
 
 
 LiteralState = Literal['head', 'genesis', 'finalized', 'justified']
+
+# Mainnet, December 2026: 3.4k entries, 1.5 MB, read in 0.2 s; parsing costs ~31 us an entry, so the budget holds ~250k
+PENDING_DEPOSITS_BUDGET_SECONDS = 8.0
+# Per socket read; the first byte came in 0.1-0.15 s
+PENDING_DEPOSITS_READ_TIMEOUT_SECONDS = 3.0
 
 
 class ConsensusClient(HTTPProvider):
@@ -156,7 +162,11 @@ class ConsensusClient(HTTPProvider):
         return list(Validator.from_response(**item) for item in data)
 
     def post_validators_by_ids(
-        self, state_id: Union[SlotNumber, BlockRoot, LiteralState], validator_ids: list[str]
+        self,
+        state_id: Union[SlotNumber, BlockRoot, LiteralState],
+        validator_ids: list[str],
+        timeout: Optional[float] = None,
+        retry_strategy: Optional[Retry] = None,
     ) -> list[Validator]:
         """Spec: https://ethereum.github.io/beacon-APIs/#/Beacon/postStateValidators"""
 
@@ -165,6 +175,8 @@ class ConsensusClient(HTTPProvider):
             path_params=(state_id,),
             query_body={'ids': validator_ids},
             force_raise=self.__raise_last_missed_slot_error,
+            timeout=timeout,
+            retry_strategy=retry_strategy,
         )
         if not isinstance(data, list):
             raise ValueError("Expected list response from postStateValidators")
@@ -189,24 +201,33 @@ class ConsensusClient(HTTPProvider):
         return list(PendingConsolidation.from_response(**item) for item in data)
 
     def get_pending_deposits(
-        self, state_id: Union[SlotNumber, BlockRoot, LiteralState], pubkeys: set[str]
+        self,
+        state_id: Union[SlotNumber, BlockRoot, LiteralState],
+        pubkeys: set[str],
+        budget_seconds: float = PENDING_DEPOSITS_BUDGET_SECONDS,
     ) -> list[PendingDeposit]:
         """
         Spec: https://ethereum.github.io/beacon-APIs/#/Beacon/getPendingDeposits
 
-        Entries of the given pubkeys only, in queue order. The queue is streamed: on mainnet it can hold
-        hundreds of thousands of entries, and the endpoint has no filter.
+        Entries of the given pubkeys only, in queue order. The queue is streamed: the endpoint has no filter.
+        A read that takes longer than `budget_seconds`, plus one socket timeout at most, raises `TimeoutError`.
         """
+        started = time.monotonic()
         stream = self.get_stream(
             self.API_GET_PENDING_DEPOSITS,
             path_params=(state_id,),
             force_raise=self.__raise_last_missed_slot_error,
-            timeout=30,
+            timeout=PENDING_DEPOSITS_READ_TIMEOUT_SECONDS,
+            retry_strategy=Retry(
+                total=1, backoff_factor=0.5, status_forcelist=self.HTTP_REQUEST_RETRY_STATUS_FORCELIST
+            ),
         )
         wanted = {pubkey.lower() for pubkey in pubkeys}
         entries = []
         with stream:
             for item in json_stream.requests.load(stream)['data']:
+                if time.monotonic() - started > budget_seconds:
+                    raise TimeoutError(f'Pending deposits were not read in {budget_seconds} seconds')
                 entry = to_standard_types(item)
                 if entry['pubkey'].lower() in wanted:
                     entries.append(PendingDeposit.from_response(**entry))

@@ -51,6 +51,7 @@ class WatcherStub:
     handled_blocks: list
     execution: object
     genesis_fork_version: bytes
+    deposit_log_sources: object
 
     def __init__(
         self,
@@ -68,6 +69,7 @@ class WatcherStub:
         self.handled_blocks = []
         self.execution = None
         self.genesis_fork_version = bytes(4)
+        self.deposit_log_sources = None
 
     def execution_requests(self, head: FullBlockInfo) -> ExecutionRequestsContext:
         """Resolved the same way the real watcher does, so handler tests cover the resolution too"""

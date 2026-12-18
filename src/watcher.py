@@ -26,6 +26,7 @@ from src.providers.consensus.client import ConsensusClient
 from src.providers.consensus.typings import ChainReorgEvent, FullBlockInfo
 from src.providers.http_provider import NotOkResponse
 from src.utils.decorators import thread_as_daemon
+from src.utils.deposit_origin import DepositLogSources
 from src.utils.execution_requests import (
     ExecutionRequestsContext,
     resolve_execution_requests,
@@ -302,3 +303,13 @@ class Watcher:
         if not addresses and self.execution:
             addresses = {self.execution.lido_contracts.lido_locator.functions.withdrawalVault().call().lower()}
         return addresses
+
+    @cached_property
+    def deposit_log_sources(self) -> DepositLogSources | None:
+        """Contracts whose logs tell a Lido deposit, None without an execution layer"""
+        if self.execution is None:
+            return None
+        return DepositLogSources(
+            deposit_contract=self.consensus.get_config_spec().DEPOSIT_CONTRACT_ADDRESS,
+            staking_router=self.execution.lido_contracts.lido_locator.functions.stakingRouter().call(),
+        )

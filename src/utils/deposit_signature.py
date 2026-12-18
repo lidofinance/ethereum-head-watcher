@@ -6,8 +6,6 @@ Spec: https://github.com/ethereum/consensus-specs/blob/dev/specs/electra/beacon-
 
 import hashlib
 
-import blst
-
 DOMAIN_DEPOSIT = bytes.fromhex('03000000')
 # Proof-of-possession ciphersuite the deposits are signed with
 POP_DST = b'BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_'
@@ -40,6 +38,9 @@ def deposit_signing_root(
 def verify_signing_root(pubkey: bytes, signing_root: bytes, signature: bytes) -> bool:
     if len(pubkey) != PUBKEY_LENGTH or len(signature) != SIGNATURE_LENGTH:
         return False
+    # Imported here: a watcher with the deposit handler disabled runs without the bindings built
+    import blst  # pylint: disable=import-outside-toplevel
+
     try:
         result = blst.P2_Affine(signature).core_verify(blst.P1_Affine(pubkey), True, signing_root, POP_DST)
     except (RuntimeError, ValueError):

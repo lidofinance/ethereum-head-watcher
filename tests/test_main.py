@@ -1,4 +1,7 @@
+import os
 import signal
+import subprocess
+import sys
 from dataclasses import MISSING, fields
 
 import pytest
@@ -165,3 +168,9 @@ def test_default_int_handler_raises_keyboard_interrupt():
     """Why the loop needs no stop flag: `except Exception` does not catch KeyboardInterrupt."""
     with pytest.raises(KeyboardInterrupt):
         signal.default_int_handler(signal.SIGTERM, None)
+
+
+def test_blst_is_not_loaded_until_a_signature_is_checked():
+    """A watcher without the deposit handler runs where the bindings are not built"""
+    code = 'import sys, src.main; assert "blst" not in sys.modules'
+    subprocess.run([sys.executable, '-c', code], check=True, env={**os.environ, 'DRY_RUN': 'true'})

@@ -35,3 +35,10 @@ def test_only_entries_of_the_given_keys_are_kept_in_queue_order(node):
 
 def test_empty_queue(node):
     assert not ConsensusClient([node.url]).get_pending_deposits('head', {OURS})
+
+
+def test_a_read_over_the_budget_fails(node):
+    node.pending_deposits = [entry(OTHER, str(i)) for i in range(100)]
+
+    with pytest.raises(TimeoutError):
+        ConsensusClient([node.url]).get_pending_deposits('head', {OURS}, budget_seconds=0)
