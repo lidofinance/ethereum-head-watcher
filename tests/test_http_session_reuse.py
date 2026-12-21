@@ -53,7 +53,7 @@ class KeepAliveNode:
             def do_POST(self):  # pylint: disable=invalid-name
                 self.rfile.read(int(self.headers.get('Content-Length', 0)))
                 if node.drops_reused_connections and self.served:
-                    self.close_connection = True
+                    self.close_connection = True  # pylint: disable=attribute-defined-outside-init
                     return
                 self._send(200, {'data': {'path': self.path}})
 
