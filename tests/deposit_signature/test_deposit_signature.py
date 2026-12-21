@@ -1,11 +1,15 @@
 import json
+import sys
 from pathlib import Path
 
 import blst
 import pytest
 
+from src.handlers.deposit import DepositHandler
+from src.utils import deposit_signature
 from src.utils.deposit_signature import (
     POP_DST,
+    check_bindings,
     deposit_signing_root,
     is_valid_deposit_signature,
     is_valid_deposit_signature_hex,
@@ -80,3 +84,33 @@ def test_hex_input():
     )
     assert not is_valid_deposit_signature_hex('0x' + pubkey.hex(), '0x' + LIDO_WC.hex(), '1000000000', '0xzz', MAINNET)
     assert not is_valid_deposit_signature_hex('0x' + pubkey.hex(), '0x' + LIDO_WC.hex(), '1000000000', '0x', MAINNET)
+
+
+def test_startup_check_uses_a_valid_vector():
+    pubkey, wc, amount, signature, fork_version = deposit_signature._KNOWN_DEPOSIT  # pylint: disable=protected-access
+    vector = VECTORS['deposits'][0]
+
+    assert vector['expected']
+    assert (pubkey.hex(), wc.hex(), amount, signature.hex(), fork_version.hex()) == (
+        vector['pk'],
+        vector['wc'],
+        vector['amount'],
+        vector['sig'],
+        vector['gfv'],
+    )
+    check_bindings()
+
+
+def test_handler_does_not_start_without_bindings(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'blst', None)
+
+    with pytest.raises(RuntimeError, match='blst bindings are not installed'):
+        DepositHandler()
+
+
+@pytest.mark.parametrize('verdict', [True, False])
+def test_handler_does_not_start_with_bindings_that_do_not_verify(monkeypatch, verdict):
+    monkeypatch.setattr(deposit_signature, 'verify_signing_root', lambda *_: verdict)
+
+    with pytest.raises(RuntimeError, match='blst bindings do not verify a known deposit signature'):
+        DepositHandler()

@@ -113,8 +113,20 @@ def test_every_supported_label_is_accepted_by_the_alert_body():
         assert getattr(body.labels, name) == value
 
 
-def test_build_handlers_defaults_to_all_handlers():
+def test_build_handlers_defaults_to_all_handlers_but_the_opt_in_ones():
     handlers = build_handlers()
+
+    assert [type(handler) for handler in handlers] == [
+        ForkHandler,
+        SlashingHandler,
+        ExitsHandler,
+        ConsolidationHandler,
+        ElTriggeredExitHandler,
+    ]
+
+
+def test_deposit_handler_runs_only_when_listed():
+    handlers = build_handlers(['slashing', 'exits', 'consolidation', 'el_triggered_exit', 'deposit'])
 
     assert [type(handler) for handler in handlers] == [
         ForkHandler,
@@ -124,6 +136,12 @@ def test_build_handlers_defaults_to_all_handlers():
         ElTriggeredExitHandler,
         DepositHandler,
     ]
+
+
+def test_default_handlers_do_not_load_blst():
+    """Unset ENABLED_HANDLERS keeps running where the bindings are not built"""
+    code = 'import sys, src.main; src.main.build_handlers(); assert "blst" not in sys.modules'
+    subprocess.run([sys.executable, '-c', code], check=True, env={**os.environ, 'DRY_RUN': 'true'})
 
 
 def test_build_handlers_uses_selected_handlers_and_mandatory_fork_handler():

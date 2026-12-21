@@ -71,6 +71,8 @@ class BeaconNodeFake:
         self.pending_deposits: list[dict] = []
         # pubkey -> withdrawal credentials; zero credentials for any other validator.
         self.withdrawal_credentials: dict[str, str] = {}
+        # Statuses to answer the next postStateValidators requests with before the data, one each.
+        self.post_validators_statuses: list[int] = []
         self._server = ThreadingHTTPServer(('127.0.0.1', 0), self._handler_class())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -109,6 +111,12 @@ class BeaconNodeFake:
                 fake.user_agents.append(self.headers.get('User-Agent', ''))
                 length = int(self.headers.get('Content-Length', 0))
                 body = json.loads(self.rfile.read(length) or b'{}')
+                if fake.post_validators_statuses:
+                    fake.requests['POST states/{state}/validators'] += 1
+                    self.send_response(fake.post_validators_statuses.pop(0))
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
                 payload = fake.respond_to_post(urlparse(self.path).path, body)
                 if payload is None:
                     self.send_response(404)

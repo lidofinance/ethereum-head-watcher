@@ -40,10 +40,15 @@ CONFIGURABLE_HANDLER_TYPES: dict[str, type[WatcherHandler]] = {
     'el_triggered_exit': ElTriggeredExitHandler,
     'deposit': DepositHandler,
 }
+# Off unless listed in ENABLED_HANDLERS: a deployment opts in to their alerts
+OPT_IN_HANDLERS = frozenset({'deposit'})
 
 
 def build_handlers(enabled_handlers: list[str] | None = None) -> list[WatcherHandler]:
-    handler_names = list(CONFIGURABLE_HANDLER_TYPES) if enabled_handlers is None else enabled_handlers
+    if enabled_handlers is None:
+        handler_names = [name for name in CONFIGURABLE_HANDLER_TYPES if name not in OPT_IN_HANDLERS]
+    else:
+        handler_names = enabled_handlers
     if not handler_names:
         raise ValueError('ENABLED_HANDLERS must contain at least one handler name')
 

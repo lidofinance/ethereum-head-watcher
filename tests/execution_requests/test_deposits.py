@@ -1,3 +1,5 @@
+import threading
+import time
 from dataclasses import dataclass
 from secrets import token_bytes
 from types import SimpleNamespace
@@ -9,6 +11,7 @@ from eth_abi import encode
 from hexbytes import HexBytes
 from web3 import Web3
 
+from src.handlers import deposit as deposit_module
 from src.handlers.deposit import (
     REGISTRY_TIMEOUT_SECONDS,
     DepositHandler,
@@ -22,7 +25,12 @@ from src.providers.consensus.typings import (
     Validator,
     ValidatorStatus,
 )
-from src.utils.deposit_origin import DEPOSIT_EVENT_TOPIC, DepositLogSources
+from src.utils.deposit_origin import (
+    DEPOSIT_EVENT_TOPIC,
+    ROUTER_DEPOSITED_TOPIC,
+    ROUTER_ETH_RECEIVED_TOPIC,
+    DepositLogSources,
+)
 from src.utils.deposit_signature import POP_DST, deposit_signing_root
 from tests.execution_requests.helpers import (
     GLOAS_HEAD_SLOT,
@@ -139,7 +147,8 @@ def test_front_run_seen_in_pending_queue(watcher: WatcherStub, key: Key, lido_wc
     [alert] = watcher.alertmanager.sent_alerts
     assert alert.labels.alertname.startswith(FRONT_RUN)
     assert foreign_wc in alert.annotations.description
-    watcher.consensus.get_pending_deposits.assert_called_once_with(block.message.state_root, {key.pubkey})
+    watcher.consensus.get_pending_deposits.assert_called_once()
+    assert watcher.consensus.get_pending_deposits.call_args.args == (block.message.state_root, {key.pubkey})
 
 
 def test_invalid_signature_without_earlier_valid_deposit(watcher: WatcherStub, key: Key, lido_wc: str):
@@ -416,7 +425,7 @@ def test_registry_is_read_with_a_short_timeout(watcher: WatcherStub, key: Key, l
     handle(watcher, [key.deposit(lido_wc)])
 
     kwargs = watcher.consensus.post_validators_by_ids.call_args.kwargs
-    assert kwargs['timeout'] == REGISTRY_TIMEOUT_SECONDS <= 5
+    assert 0 < kwargs['timeout'] <= REGISTRY_TIMEOUT_SECONDS <= 5
     assert kwargs['retry_strategy'].total == 1
 
 
@@ -489,14 +498,30 @@ def test_block_without_deposits_does_not_read_the_addresses():
     assert watcher.addresses_read == 0
 
 
-def test_unreadable_addresses_leave_the_head_handled(key: Key):
+def test_unreadable_addresses_are_reported_once_until_they_are_read(key: Key):
     watcher = AddressesCounted(addresses_error=RuntimeError('execution layer is down'))
+    handler = DepositHandler()
+    first, second, third, fourth = (key.deposit(credentials('0x' + 'ab' * 20), index=i) for i in range(4))
 
-    handle(watcher, [key.deposit(credentials('0x' + 'ab' * 20))])
+    handler.handle(watcher, create_sample_block(deposits=[first])).result()
+    handler.handle(watcher, create_sample_block(deposits=[second])).result()
 
-    assert watcher.addresses_read == 1
-    assert not watcher.alertmanager.sent_alerts
+    [alert] = alerts(watcher, CHECK_FAILED)
+    assert len(watcher.alertmanager.sent_alerts) == 1
+    assert 'withdrawal addresses were not read' in alert.annotations.description
+    assert 'deposit index: 0' in alert.annotations.description
     watcher.consensus.post_validators_by_ids.assert_not_called()
+
+    watcher.addresses_error = None
+    watcher.consensus.post_validators_by_ids.return_value = [registered(key, credentials(gen_random_address()))]
+    handler.handle(watcher, create_sample_block(deposits=[third])).result()
+
+    assert len(alerts(watcher, FRONT_RUN)) == 1
+
+    watcher.addresses_error = RuntimeError('execution layer is down again')
+    handler.handle(watcher, create_sample_block(deposits=[fourth])).result()
+
+    assert len(alerts(watcher, CHECK_FAILED)) == 2
 
 
 DEPOSIT_CONTRACT = '0x00000000219ab540356cBB839Cbe05303d7705Fa'
@@ -525,11 +550,12 @@ def deposit_log(deposit: DepositRequest, tx: str, amount: int | None = None) -> 
     }
 
 
-def router_log(tx: str) -> dict:
+def router_log(tx: str, keys: int = 1, topic: str = ROUTER_DEPOSITED_TOPIC, amount: int | None = None) -> dict:
+    """`StakingRouterETHDeposited` for `keys` deposits of 32 ETH by default; `amount` in wei"""
     return {
         'address': STAKING_ROUTER,
-        'topics': [HexBytes('0x' + '1a' * 32)],
-        'data': HexBytes(b''),
+        'topics': [HexBytes(topic), HexBytes(encode(['uint256'], [1]))],
+        'data': HexBytes(encode(['uint256'], [keys * 32 * ETH * 10**9 if amount is None else amount])),
         'transactionHash': HexBytes(tx),
     }
 
@@ -669,3 +695,248 @@ def test_deposit_event_topic():
     assert '0x' + Web3.keccak(text='DepositEvent(bytes,bytes,bytes,bytes,bytes)').hex().removeprefix('0x') == (
         DEPOSIT_EVENT_TOPIC
     )
+
+
+def eth_received_log(tx: str) -> dict:
+    return {
+        'address': STAKING_ROUTER,
+        'topics': [HexBytes(ROUTER_ETH_RECEIVED_TOPIC)],
+        'data': HexBytes(encode(['uint256'], [32 * ETH * 10**9])),
+        'transactionHash': HexBytes(tx),
+    }
+
+
+def test_wrapper_around_the_router_gets_no_alert(
+    watcher: WatcherStub, get_logs: MagicMock, lido_wc: str, foreign_wc: str
+):
+    ours, thief = Key.random(), Key.random()
+    our_deposit, their_deposit = ours.deposit(lido_wc, index=1), thief.deposit(lido_wc, amount=1 * ETH, index=2)
+    get_logs.return_value = [
+        router_log(LIDO_TX),
+        eth_received_log(LIDO_TX),
+        deposit_log(our_deposit, LIDO_TX),
+        deposit_log(their_deposit, LIDO_TX),
+    ]
+    validators = {ours.pubkey: registered(ours, lido_wc), thief.pubkey: registered(thief, foreign_wc)}
+    watcher.consensus.post_validators_by_ids.side_effect = lambda _, ids, **__: [validators[i] for i in ids]
+
+    handle_at(watcher, [our_deposit, their_deposit])
+
+    assert not watcher.alertmanager.sent_alerts
+    assert watcher.consensus.post_validators_by_ids.call_args.args[1] == [ours.pubkey]
+
+
+def test_unmatched_router_transaction_is_checked_as_lido_and_says_so(
+    watcher: WatcherStub, get_logs: MagicMock, lido_wc: str, foreign_wc: str
+):
+    ours, thief = Key.random(), Key.random()
+    our_deposit, their_deposit = ours.deposit(lido_wc, index=1), thief.deposit(lido_wc, amount=1 * ETH, index=2)
+    get_logs.return_value = [
+        router_log(LIDO_TX, keys=2),
+        deposit_log(our_deposit, LIDO_TX),
+        deposit_log(their_deposit, LIDO_TX),
+    ]
+    watcher.consensus.post_validators_by_ids.return_value = [registered(ours, lido_wc), registered(thief, foreign_wc)]
+
+    handle_at(watcher, [our_deposit, their_deposit])
+
+    [alert] = watcher.alertmanager.sent_alerts
+    assert alert.labels.alertname.startswith(FRONT_RUN)
+    assert thief.pubkey in alert.annotations.description
+    assert 'Made by Lido: unknown, the StakingRouter logs of its transaction do not account for it' in (
+        alert.annotations.description
+    )
+
+
+@pytest.mark.parametrize('their_wc', ['ours', 'foreign'])
+def test_foreign_twin_later_in_the_head_does_not_hide_a_burnt_lido_deposit(
+    watcher: WatcherStub, get_logs: MagicMock, key: Key, lido_wc: str, foreign_wc: str, their_wc: str
+):
+    """The queue holds every deposit of the key, so the Lido one is located among all of them, not from the end"""
+    burnt = key.deposit(lido_wc, index=1, valid=False)
+    valid = key.deposit(lido_wc if their_wc == 'ours' else foreign_wc, amount=1 * ETH, index=2)
+    twin = DepositRequest(
+        pubkey=burnt.pubkey,
+        withdrawal_credentials=burnt.withdrawal_credentials,
+        amount=burnt.amount,
+        signature=burnt.signature,
+        index='3',
+    )
+    get_logs.return_value = [
+        router_log(LIDO_TX),
+        deposit_log(burnt, LIDO_TX),
+        deposit_log(valid, OTHER_TX),
+        deposit_log(twin, OTHER_TX),
+    ]
+    watcher.consensus.get_pending_deposits.return_value = [queued(burnt), queued(valid), queued(twin)]
+
+    handle_at(watcher, [burnt, valid, twin])
+
+    [alert] = watcher.alertmanager.sent_alerts
+    assert alert.labels.alertname.startswith(INVALID_SIGNATURE)
+    assert 'Deposit index: 1' in alert.annotations.description
+    assert 'Made by Lido: yes' in alert.annotations.description
+
+
+def test_foreign_valid_deposit_earlier_in_the_head_front_runs_ours(
+    watcher: WatcherStub, get_logs: MagicMock, key: Key, lido_wc: str, foreign_wc: str
+):
+    thief = key.deposit(foreign_wc, amount=1 * ETH, index=1)
+    ours = key.deposit(lido_wc, index=2)
+    get_logs.return_value = [deposit_log(thief, OTHER_TX), router_log(LIDO_TX), deposit_log(ours, LIDO_TX)]
+    watcher.consensus.get_pending_deposits.return_value = [queued(thief), queued(ours)]
+
+    handle_at(watcher, [thief, ours])
+
+    [alert] = watcher.alertmanager.sent_alerts
+    assert alert.labels.alertname.startswith(FRONT_RUN)
+    assert foreign_wc in alert.annotations.description
+
+
+def test_registry_post_is_retried_once(watcher: WatcherStub, key: Key, lido_wc: str, foreign_wc: str):
+    node = BeaconNodeFake(validators={'0': key.pubkey}).start()
+    node.withdrawal_credentials = {key.pubkey: foreign_wc}
+    node.post_validators_statuses = [503]
+    watcher.consensus = ConsensusClient([node.url])
+    try:
+        handle(watcher, [key.deposit(lido_wc)])
+    finally:
+        node.stop()
+
+    assert node.requests['POST states/{state}/validators'] == 2
+    [alert] = watcher.alertmanager.sent_alerts
+    assert alert.labels.alertname.startswith(FRONT_RUN)
+
+
+def test_error_while_replaying_one_key_fails_that_key_only(
+    watcher: WatcherStub, monkeypatch, lido_wc: str, foreign_wc: str
+):
+    stolen, broken, queued_stolen = Key.random(), Key.random(), Key.random()
+    deposits = [
+        stolen.deposit(lido_wc, index=1),
+        broken.deposit(lido_wc, index=2),
+        queued_stolen.deposit(lido_wc, index=3),
+    ]
+    thief = queued_stolen.deposit(foreign_wc, amount=1 * ETH)
+    watcher.consensus.post_validators_by_ids.return_value = [registered(stolen, foreign_wc)]
+    watcher.consensus.get_pending_deposits.return_value = [queued(thief), queued(deposits[1]), queued(deposits[2])]
+    check = deposit_module.is_valid_deposit_signature_hex
+
+    def blst_missing_for_one_key(pubkey, *args):
+        if pubkey == broken.pubkey:
+            raise ImportError('No module named blst')
+        return check(pubkey, *args)
+
+    monkeypatch.setattr(deposit_module, 'is_valid_deposit_signature_hex', blst_missing_for_one_key)
+
+    handle(watcher, deposits)
+
+    [front_run] = alerts(watcher, FRONT_RUN)
+    assert stolen.pubkey in front_run.annotations.description
+    assert queued_stolen.pubkey in front_run.annotations.description
+    [failed] = alerts(watcher, CHECK_FAILED)
+    assert 'pending deposits queue was not replayed (ImportError)' in failed.annotations.description
+    assert broken.pubkey in failed.annotations.description
+    assert stolen.pubkey not in failed.annotations.description
+
+
+def test_unexpected_error_fails_the_check_of_what_is_left(watcher: WatcherStub, lido_wc: str, foreign_wc: str):
+    stolen, garbled, new = Key.random(), Key.random(), Key.random()
+    deposits = [stolen.deposit(lido_wc, index=1), garbled.deposit(lido_wc, index=2), new.deposit(lido_wc, index=3)]
+    garbled_validator = registered(garbled, lido_wc)
+    garbled_validator.validator.withdrawal_credentials = None
+    watcher.consensus.post_validators_by_ids.return_value = [registered(stolen, foreign_wc), garbled_validator]
+
+    handle(watcher, deposits)
+
+    [front_run] = alerts(watcher, FRONT_RUN)
+    assert stolen.pubkey in front_run.annotations.description
+    [failed] = alerts(watcher, CHECK_FAILED)
+    assert 'deposits were not checked (AttributeError)' in failed.annotations.description
+    assert garbled.pubkey in failed.annotations.description
+    assert new.pubkey in failed.annotations.description
+    assert stolen.pubkey not in failed.annotations.description
+
+
+def test_failed_alert_delivery_leaves_the_head_unhandled(watcher: WatcherStub, key: Key, lido_wc: str, foreign_wc: str):
+    """The head is retried and the alerts already sent are not repeated"""
+    watcher.consensus.post_validators_by_ids.return_value = [registered(key, foreign_wc)]
+    watcher.alertmanager.send_alerts = MagicMock(side_effect=ConnectionError('alertmanager is down'))
+
+    with pytest.raises(ConnectionError):
+        handle(watcher, [key.deposit(lido_wc)])
+
+
+@pytest.fixture
+def short_budget(monkeypatch):
+    monkeypatch.setattr(deposit_module, 'HEAD_BUDGET_SECONDS', 1.0)
+    monkeypatch.setattr(deposit_module, 'MIN_READ_SECONDS', 0.5)
+    released = threading.Event()
+    yield released
+    released.set()
+
+
+def test_hanging_read_fails_the_check_by_the_deadline(
+    watcher: WatcherStub, short_budget: threading.Event, key: Key, lido_wc: str
+):
+    watcher.consensus.post_validators_by_ids.side_effect = lambda *_, **__: short_budget.wait(5)
+
+    started = time.monotonic()
+    handle(watcher, [key.deposit(lido_wc, index=4)])
+
+    assert time.monotonic() - started < 2
+    # Both attempts of the registry read fit into what is left
+    assert watcher.consensus.post_validators_by_ids.call_args.kwargs['timeout'] <= 1.0 / 2
+    [alert] = watcher.alertmanager.sent_alerts
+    assert alert.labels.alertname.startswith(CHECK_FAILED)
+    assert 'validator registry was not read (no answer within the 1.0 s budget of the head)' in (
+        alert.annotations.description
+    )
+    assert 'deposit index: 4' in alert.annotations.description
+
+
+def test_stage_without_time_left_is_not_started(
+    watcher: WatcherStub, short_budget: threading.Event, key: Key, lido_wc: str
+):
+    def slow_registry(*_, **__):
+        threading.Event().wait(0.6)
+        return []
+
+    watcher.consensus.post_validators_by_ids.side_effect = slow_registry
+
+    handle(watcher, [key.deposit(lido_wc)])
+
+    watcher.consensus.get_pending_deposits.assert_not_called()
+    [alert] = watcher.alertmanager.sent_alerts
+    assert 'pending deposits queue was not read (no time left of the 1.0 s budget of the head)' in (
+        alert.annotations.description
+    )
+
+
+def test_reads_get_what_is_left_of_the_budget(watcher: WatcherStub, key: Key, lido_wc: str):
+    deposit = key.deposit(lido_wc)
+    watcher.consensus.get_pending_deposits.return_value = [queued(deposit)]
+
+    handle(watcher, [deposit])
+
+    assert 0 < watcher.consensus.get_pending_deposits.call_args.kwargs['budget_seconds'] <= 8
+    assert 0 < watcher.consensus.post_validators_by_ids.call_args.kwargs['timeout'] <= 8 / 2
+
+
+def test_slow_failure_of_the_logs_read_is_not_retried(
+    watcher: WatcherStub, get_logs: MagicMock, monkeypatch, key: Key, lido_wc: str
+):
+    """The retry is for a node that does not have the block yet and says so at once, not for one that hangs"""
+    monkeypatch.setattr(deposit_module, 'ORIGIN_FAST_FAILURE_SECONDS', 0.05)
+
+    def slow_failure(*_):
+        threading.Event().wait(0.1)
+        raise ValueError('read timed out')
+
+    get_logs.side_effect = slow_failure
+
+    handle_at(watcher, [key.deposit(lido_wc)])
+
+    assert get_logs.call_count == 1
+    [failed] = alerts(watcher, CHECK_FAILED)
+    assert "deposit transactions were not read, checked as Lido's (ValueError)" in failed.annotations.description

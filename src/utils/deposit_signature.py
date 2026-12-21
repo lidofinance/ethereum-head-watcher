@@ -1,7 +1,7 @@
 """
 Deposit signature check the way the consensus layer does it when a deposit creates a validator.
 
-Spec: https://github.com/ethereum/consensus-specs/blob/dev/specs/electra/beacon-chain.md#new-is_valid_deposit_signature
+Spec: https://github.com/ethereum/consensus-specs/blob/master/specs/electra/beacon-chain.md#new-is_valid_deposit_signature
 """
 
 import hashlib
@@ -57,6 +57,32 @@ def is_valid_deposit_signature(
         return False
     signing_root = deposit_signing_root(pubkey, withdrawal_credentials, amount_gwei, genesis_fork_version)
     return verify_signing_root(pubkey, signing_root, signature)
+
+
+# A mainnet deposit (slot 15883374), one of the vectors in tests/deposit_signature
+_KNOWN_DEPOSIT = (
+    bytes.fromhex('862e30cc29359758318628cf80b23647759414fc5a92f0b6fd47cb8d0966d4431a20ec0b40c4d35fbad6738cf9473a6b'),
+    bytes.fromhex('010000000000000000000000116ba62f273a0859b9b29bbe4adc310c749a5e9f'),
+    32_000_000_000,
+    bytes.fromhex(
+        'aec997f4d4a7042bbe3359b1db784e4fa4fb9222171a413d5557322c448795712f163396103f2a824ec5d07bfa3ba0f4'
+        '12d89df9535c14c0490ec4ac08f4ccd311900df1995705ef6b1167c49e82a384b7a809da273a183b04e6d5861027b625'
+    ),
+    bytes(4),
+)
+
+
+def check_bindings() -> None:
+    """Raises when blst can not be imported or does not tell a known deposit signature from a forged one"""
+    try:
+        import blst  # pylint: disable=import-outside-toplevel,unused-import
+    except ImportError as e:
+        raise RuntimeError('blst bindings are not installed, build them with scripts/build_blst.sh') from e
+    pubkey, withdrawal_credentials, amount, signature, fork_version = _KNOWN_DEPOSIT
+    valid = is_valid_deposit_signature(pubkey, withdrawal_credentials, amount, signature, fork_version)
+    forged = is_valid_deposit_signature(pubkey, withdrawal_credentials, amount + 1, signature, fork_version)
+    if not valid or forged:
+        raise RuntimeError('blst bindings do not verify a known deposit signature, rebuild them')
 
 
 def is_valid_deposit_signature_hex(

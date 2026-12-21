@@ -24,10 +24,17 @@ before the first valid one is dropped by the consensus layer: it is ignored when
 `InvalidSignature` alert when it is ours. Keys API is not involved in the decision; it only adds the operator name to
 the alert.
 
-Anyone can deposit with our withdrawal credentials, so a deposit counts as Lido's only when its transaction has a log of
-the StakingRouter (from the Lido Locator): one `eth_getLogs` by block hash for a block with such deposits. Without an
-execution layer every deposit is checked, and the alerts say the origin was not checked. When the logs can not be read
-or do not match the block, the deposits are checked as Lido's and the check is reported as failed.
+Anyone can deposit with our withdrawal credentials, so a deposit counts as Lido's only when the StakingRouter (from the
+Lido Locator) made it: one `eth_getLogs` by block hash for a block with such deposits, and each deposit is matched to
+the router event of its transaction. `StakingRouterETHDeposited` is followed by its `amount / 32 ETH` deposits,
+`StakingRouterETHTopUp` follows top-ups that add up to its amount; any other deposit of the transaction is not Lido's.
+When the router logs of a transaction do not account for its deposits that way, the deposits are checked as Lido's and
+the alerts say the origin is unknown. Without an execution layer every deposit is checked, and the alerts say the
+origin was not checked. When the logs can not be read or do not match the block, the deposits are checked as Lido's and
+the check is reported as failed.
+
+The handler is off unless `ENABLED_HANDLERS` lists `deposit`. A head gets 8 seconds for the checks; whatever is not
+checked by then, or fails for any other reason, is reported with `HeadWatcherDepositCheckFailed`.
 
 | Alert                                              | Severity | When                                                                                          |
 |----------------------------------------------------|----------|-----------------------------------------------------------------------------------------------|
@@ -38,10 +45,11 @@ or do not match the block, the deposits are checked as Lido's and the check is r
 
 The handler needs the consensus layer and the withdrawal addresses: `VALID_WITHDRAWAL_ADDRESSES`, or, when it is empty,
 the Withdrawal Vault from the Lido Locator (`KEYS_SOURCE=keys_api` with an execution layer). With neither it logs a
-warning once and checks nothing; when the Lido Locator can not be read it logs an error and checks nothing until it can.
-`WrongWithdrawalCredentialsType` takes the expected type from the deposit itself, so a Lido deposit of the wrong type to
-a new key is not caught. Signatures are verified with [blst](https://github.com/supranational/blst), built from the
-`vendor/blst` submodule (see below).
+warning once and checks nothing; when the Lido Locator can not be read it sends `HeadWatcherDepositCheckFailed` once and
+checks nothing until it can. `WrongWithdrawalCredentialsType` takes the expected type from the deposit itself, so a
+Lido deposit of the wrong type to a new key is not caught. Signatures are verified with
+[blst](https://github.com/supranational/blst), built from the `vendor/blst` submodule (see below); with the handler
+enabled the watcher checks the bindings on a known deposit at startup and does not start without working ones.
 
 ## Run via docker to monitor Lido validators
 
@@ -110,7 +118,7 @@ in an error or a response body (`api_key`, `password`, `client_secret` and the l
 ---
 `ENABLED_HANDLERS` - Comma-separated list of configurable handlers enabled for this instance. Available handlers: `slashing`, `exits`, `consolidation`, `el_triggered_exit`, `deposit`. Chain reorganization monitoring is always enabled
 * **Required:** false
-* **Default:** all available handlers
+* **Default:** all available handlers except `deposit`, which runs only when listed
 ---
 `KEYS_SOURCE` - Keys source. If `keys_api` - application will fetch keys from Keys API, if `file` - application will fetch keys from `KEYS_FILE_PATH`
 * **Required:** false

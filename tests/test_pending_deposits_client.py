@@ -42,3 +42,14 @@ def test_a_read_over_the_budget_fails(node):
 
     with pytest.raises(TimeoutError):
         ConsensusClient([node.url]).get_pending_deposits('head', {OURS}, budget_seconds=0)
+
+
+def test_post_of_validators_is_retried_on_a_server_error(node):
+    """urllib3 does not retry a POST by default, and this one only reads"""
+    node.validators = {'0': OURS}
+    node.post_validators_statuses = [503]
+
+    validators = ConsensusClient([node.url]).post_validators_by_ids('head', [OURS])
+
+    assert [v.validator.pubkey for v in validators] == [OURS]
+    assert node.requests['POST states/{state}/validators'] == 2

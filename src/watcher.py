@@ -9,6 +9,7 @@ from typing import Optional
 import json_stream.requests
 import sseclient
 from unsync import Unfuture, unsync
+from urllib3 import Retry
 
 from src import variables
 from src.constants import SECONDS_PER_SLOT, SLOTS_PER_EPOCH
@@ -38,6 +39,7 @@ logger = logging.getLogger()
 
 KEEP_MAX_HANDLED_BLOCKS_COUNT = 96  # Keep only the last 96 slots (3 epochs) for chain reorgs check
 MAX_VALIDATORS_INDEX_FETCH_REQUESTS = 50
+DEPOSIT_LOG_SOURCES_TIMEOUT_SECONDS = 3.0
 
 
 class Watcher:
@@ -310,6 +312,9 @@ class Watcher:
         if self.execution is None:
             return None
         return DepositLogSources(
-            deposit_contract=self.consensus.get_config_spec().DEPOSIT_CONTRACT_ADDRESS,
+            # Read on the first head with a deposit to our credentials, so not with the minutes of the client defaults
+            deposit_contract=self.consensus.get_config_spec(
+                timeout=DEPOSIT_LOG_SOURCES_TIMEOUT_SECONDS, retry_strategy=Retry(total=0)
+            ).DEPOSIT_CONTRACT_ADDRESS,
             staking_router=self.execution.lido_contracts.lido_locator.functions.stakingRouter().call(),
         )
