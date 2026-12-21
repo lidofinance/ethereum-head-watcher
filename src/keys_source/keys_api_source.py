@@ -1,9 +1,8 @@
 import logging
 
-import json_stream.requests
-
 from src import variables
 from src.keys_source.base_source import BaseSource
+from src.providers.http_provider import streamed_json
 from src.providers.keys_api.client import KeysAPIClient
 from src.providers.keys_api.typings import KeysApiStatus
 
@@ -36,15 +35,11 @@ class KeysApiSource(BaseSource):
             return None
 
         logger.info({'msg': 'Updating User keys'})
-        modules_operators_stream = self.keys_api.get_operators_stream()
-        module_operators_name, self.modules_operators_dict = KeysAPIClient.parse_modules(
-            json_stream.requests.load(modules_operators_stream)['data']
-        )
+        with streamed_json(self.keys_api.get_operators_stream()) as modules_operators:
+            module_operators_name, self.modules_operators_dict = KeysAPIClient.parse_modules(modules_operators['data'])
 
-        fetched_lido_keys_stream = self.keys_api.get_used_lido_keys_stream()
-        user_keys = KeysAPIClient.parse_keys(
-            json_stream.requests.load(fetched_lido_keys_stream)['data'], module_operators_name
-        )
+        with streamed_json(self.keys_api.get_used_lido_keys_stream()) as used_lido_keys:
+            user_keys = KeysAPIClient.parse_keys(used_lido_keys['data'], module_operators_name)
 
         # Saved only after a full load: a failed one has to be retried, not skipped as unchanged
         self.keys_api_nonce = current_nonce

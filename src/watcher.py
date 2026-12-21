@@ -6,7 +6,6 @@ from dataclasses import asdict
 from functools import cached_property
 from typing import Optional
 
-import json_stream.requests
 import sseclient
 from unsync import Unfuture, unsync
 
@@ -24,7 +23,7 @@ from src.metrics.prometheus.watcher import (
 from src.providers.alertmanager.client import AlertmanagerClient
 from src.providers.consensus.client import ConsensusClient
 from src.providers.consensus.typings import ChainReorgEvent, FullBlockInfo
-from src.providers.http_provider import NotOkResponse
+from src.providers.http_provider import NotOkResponse, streamed_json
 from src.utils.decorators import thread_as_daemon
 from src.utils.execution_requests import (
     ExecutionRequestsContext,
@@ -173,10 +172,10 @@ class Watcher:
 
     def _update_validators_full(self) -> bool:
         try:
-            stream = self.consensus.get_validators_stream('head')
-            self.indexed_validators_keys = ConsensusClient.parse_validators(
-                json_stream.requests.load(stream)['data'], self.indexed_validators_keys
-            )
+            with streamed_json(self.consensus.get_validators_stream('head')) as body:
+                self.indexed_validators_keys = ConsensusClient.parse_validators(
+                    body['data'], self.indexed_validators_keys
+                )
         except Exception as e:  # pylint: disable=broad-except
             logger.error({'msg': f'Error while getting validators: {e}'})
             return False
@@ -267,13 +266,13 @@ class Watcher:
     def listen_chain_reorg_event(self):
         try:
             logger.info({'msg': 'Listening chain reorg events'})
-            response = self.consensus.get_chain_reorg_stream()
-            client = sseclient.SSEClient(response)
-            for event in client.events():
-                logger.warning({'msg': f'Chain reorg event: {event.data}'})
-                event = ChainReorgEvent.from_response(**json.loads(event.data))
-                with self._chain_reorgs_lock:
-                    self.chain_reorgs[event.slot] = event
+            with self.consensus.get_chain_reorg_stream() as response:
+                client = sseclient.SSEClient(response)
+                for event in client.events():
+                    logger.warning({'msg': f'Chain reorg event: {event.data}'})
+                    event = ChainReorgEvent.from_response(**json.loads(event.data))
+                    with self._chain_reorgs_lock:
+                        self.chain_reorgs[event.slot] = event
         except Exception as e:  # pylint: disable=broad-except
             logger.error({'msg': 'Error while listening chain reorg events', 'exception': str(e)})
 
