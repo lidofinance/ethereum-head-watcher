@@ -1,12 +1,15 @@
 import logging
+import threading
 import time
 from abc import ABC
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from http import HTTPStatus
-from typing import Callable, Iterator, Optional, Sequence, Tuple
+from typing import Any, Callable, Hashable, Iterator, Optional, Sequence, Tuple
 from urllib.parse import urljoin, urlparse
 
+import json_stream
 from prometheus_client import Histogram
 from requests import Response, Session
 from requests.adapters import HTTPAdapter
@@ -18,6 +21,25 @@ from src.utils.build import user_agent
 from src.utils.urls import mask_urls_in
 
 logger = logging.getLogger(__name__)
+
+STREAM_CHUNK_BYTES = 10 * 1024
+STREAM_TAIL_LIMIT_BYTES = 64 * 1024
+
+
+@contextmanager
+def streamed_json(response: Response) -> Iterator[Any]:
+    """
+    Parses a streamed JSON body and closes it so that its connection goes back to the pool.
+
+    The parser stops at the end of the value it was asked for, and a body that is not read to the end loses its
+    socket on close. So once parsing is done the rest is read, up to about `STREAM_TAIL_LIMIT_BYTES`; a longer tail is
+    left unread and costs the socket. Not for an endless stream (SSE).
+    """
+    with response:
+        yield json_stream.load(iter(partial(response.raw.read, STREAM_CHUNK_BYTES, decode_content=True), b''))
+        tail = 0
+        while tail < STREAM_TAIL_LIMIT_BYTES and (chunk := response.raw.read(STREAM_CHUNK_BYTES, decode_content=True)):
+            tail += len(chunk)
 
 
 @dataclass
@@ -71,14 +93,50 @@ class HTTPProvider(ABC):
             backoff_factor=self.HTTP_REQUEST_SLEEP_BEFORE_RETRY_IN_SECONDS,
         )
 
+        # Kept per thread (a Session is not thread-safe) and per retry strategy (it lives on the mounted adapter)
+        self._sessions = threading.local()
+
     @staticmethod
     def _urljoin(host, url):
         if not host.endswith('/'):
             host += '/'
         return urljoin(host, url)
 
+    @staticmethod
+    def _retry_key(retry_strategy: Retry) -> Hashable:
+        """
+        What makes two retry strategies behave the same. Callers build a fresh `Retry` for every call, so the object
+        itself cannot be the key; `history` is left out because it is the record of one request, not configuration.
+        """
+
+        def hashable(value):
+            if isinstance(value, (list, tuple)):
+                return tuple(value)
+            if isinstance(value, set):
+                return frozenset(value)
+            return value if isinstance(value, Hashable) else repr(value)
+
+        return tuple(
+            sorted((name, hashable(value)) for name, value in vars(retry_strategy).items() if name != 'history')
+        )
+
     def _prepare_session(self, custom_retry_strategy: Retry | None) -> Session:
-        adapter = HTTPAdapter(max_retries=custom_retry_strategy or self.default_retry_strategy)
+        """The calling thread's session for this retry strategy, created on first use and reused afterwards"""
+        retry_strategy = custom_retry_strategy or self.default_retry_strategy
+        sessions: dict[Hashable, Session] | None = getattr(self._sessions, 'by_retry', None)
+        if sessions is None:
+            sessions = self._sessions.by_retry = {}
+
+        key = self._retry_key(retry_strategy)
+        session = sessions.get(key)
+        if session is None:
+            session = self._new_session(retry_strategy)
+            sessions[key] = session
+        return session
+
+    @staticmethod
+    def _new_session(retry_strategy: Retry) -> Session:
+        adapter = HTTPAdapter(max_retries=retry_strategy)
         session = Session()
         session.headers['User-Agent'] = user_agent()
         session.mount("https://", adapter)
@@ -361,11 +419,16 @@ class HTTPProvider(ABC):
 
         with self.PROMETHEUS_HISTOGRAM.time() as t, self._rpc_observation(host, endpoint) as observed:
             try:
-                response = self._prepare_session(retry_strategy).post(
-                    self._urljoin(host, complete_endpoint if path_params else endpoint),
-                    json=query_body,
-                    timeout=None if isinstance(timeout, InfinityType) else timeout or self.HTTP_REQUEST_TIMEOUT,
-                )
+                # A POST gets a fresh connection, as before sessions were kept. urllib3 does not retry a POST after a
+                # read error. A kept connection that the peer closed while it sat idle is noticed before use, but one
+                # that is reset on the next packet, silently dropped, or closed just as the request is sent is not,
+                # and the request would be lost. POSTs (alerts, validators by ids) are few next to the GETs.
+                with self._new_session(retry_strategy or self.default_retry_strategy) as session:
+                    response = session.post(
+                        self._urljoin(host, complete_endpoint if path_params else endpoint),
+                        json=query_body,
+                        timeout=None if isinstance(timeout, InfinityType) else timeout or self.HTTP_REQUEST_TIMEOUT,
+                    )
             except Exception as error:
                 logger.debug({'msg': mask_urls_in(str(error))})
                 t.labels(
