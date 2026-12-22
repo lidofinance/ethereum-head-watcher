@@ -2,7 +2,6 @@ import time
 from http import HTTPStatus
 from typing import Callable, Literal, Optional, Union
 
-import json_stream.requests
 from json_stream import to_standard_types
 from json_stream.base import TransientStreamingJSONList
 from requests import Response
@@ -21,7 +20,7 @@ from src.providers.consensus.typings import (
     PendingDeposit,
     Validator,
 )
-from src.providers.http_provider import HTTPProvider, NotOkResponse
+from src.providers.http_provider import HTTPProvider, NotOkResponse, streamed_json
 from src.typings import BlockRoot, Infinity, SlotNumber
 from src.variables import (
     CL_REQUEST_RETRY_COUNT,
@@ -228,8 +227,8 @@ class ConsensusClient(HTTPProvider):
         )
         wanted = {pubkey.lower() for pubkey in pubkeys}
         entries = []
-        with stream:
-            for item in json_stream.requests.load(stream)['data']:
+        with streamed_json(stream) as body:
+            for item in body['data']:
                 if time.monotonic() - started > budget_seconds:
                     raise TimeoutError(f'Pending deposits were not read in {budget_seconds} seconds')
                 entry = to_standard_types(item)
