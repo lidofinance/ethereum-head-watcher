@@ -6,6 +6,7 @@ from dataclasses import MISSING, fields
 
 import pytest
 
+from src import variables
 from src.alerts.common import CommonAlert
 from src.handlers.consolidation import ConsolidationHandler
 from src.handlers.deposit import DepositHandler
@@ -125,7 +126,8 @@ def test_build_handlers_defaults_to_all_handlers_but_the_opt_in_ones():
     ]
 
 
-def test_deposit_handler_runs_only_when_listed():
+def test_deposit_handler_runs_only_when_listed(monkeypatch):
+    monkeypatch.setattr(variables, 'VALID_WITHDRAWAL_ADDRESSES', ['0x' + 'ab' * 20])
     handlers = build_handlers(['slashing', 'exits', 'consolidation', 'el_triggered_exit', 'deposit'])
 
     assert [type(handler) for handler in handlers] == [

@@ -1,6 +1,8 @@
 import pytest
+from urllib3 import Retry
 
 from src.providers.consensus.client import ConsensusClient
+from src.providers.http_provider import NotOkResponse
 from tests.node_fake import BeaconNodeFake
 
 OURS = '0x' + 'a1' * 48
@@ -44,12 +46,25 @@ def test_a_read_over_the_budget_fails(node):
         ConsensusClient([node.url]).get_pending_deposits('head', {OURS}, budget_seconds=0)
 
 
-def test_post_of_validators_is_retried_on_a_server_error(node):
+def test_post_of_validators_is_retried_with_the_strategy_of_the_caller(node):
     """urllib3 does not retry a POST by default, and this one only reads"""
     node.validators = {'0': OURS}
     node.post_validators_statuses = [503]
 
-    validators = ConsensusClient([node.url]).post_validators_by_ids('head', [OURS])
+    validators = ConsensusClient([node.url]).post_validators_by_ids(
+        'head', [OURS], retry_strategy=Retry(total=1, status_forcelist=[503])
+    )
 
     assert [v.validator.pubkey for v in validators] == [OURS]
     assert node.requests['POST states/{state}/validators'] == 2
+
+
+def test_post_of_validators_is_not_retried_by_default(node):
+    """The next node is asked instead"""
+    node.validators = {'0': OURS}
+    node.post_validators_statuses = [503]
+
+    with pytest.raises(NotOkResponse):
+        ConsensusClient([node.url]).post_validators_by_ids('head', [OURS])
+
+    assert node.requests['POST states/{state}/validators'] == 1

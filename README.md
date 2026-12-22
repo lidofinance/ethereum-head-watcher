@@ -16,22 +16,15 @@ Currently it supports:
 ## Deposit checks
 
 The `deposit` handler takes every deposit request applied at the head whose withdrawal credentials are `0x01` or `0x02`
-credentials of one of the valid withdrawal addresses and that was made by Lido, and checks which credentials the key
-actually ended up with. The consensus layer takes them from the first deposit of the key with a valid signature and
-turns every later deposit into a top-up, so the history is read from the beacon state the deposit was applied to: the
-validator registry, and the pending deposits queue for a key that has no validator yet. A deposit of the key that comes
-before the first valid one is dropped by the consensus layer: it is ignored when it is someone else's and is the
-`InvalidSignature` alert when it is ours. Keys API is not involved in the decision; it only adds the operator name to
-the alert.
+credentials of one of `VALID_WITHDRAWAL_ADDRESSES`, and checks which credentials the key actually ended up with. The
+consensus layer takes them from the first deposit of the key with a valid signature and turns every later deposit into a
+top-up, so the history is read from the beacon state the deposit was applied to: the validator registry, and the pending
+deposits queue for a key that has no validator yet. A deposit of the key that comes before the first valid one is
+dropped by the consensus layer: it is the `InvalidSignature` alert when it is to our credentials and is ignored
+otherwise. Keys API is not involved in the decision; it only adds the operator name to the alert.
 
-Anyone can deposit with our withdrawal credentials, so a deposit counts as Lido's only when the StakingRouter (from the
-Lido Locator) made it: one `eth_getLogs` by block hash for a block with such deposits, and each deposit is matched to
-the router event of its transaction. `StakingRouterETHDeposited` is followed by its `amount / 32 ETH` deposits,
-`StakingRouterETHTopUp` follows top-ups that add up to its amount; any other deposit of the transaction is not Lido's.
-When the router logs of a transaction do not account for its deposits that way, the deposits are checked as Lido's and
-the alerts say the origin is unknown. Without an execution layer every deposit is checked, and the alerts say the
-origin was not checked. When the logs can not be read or do not match the block, the deposits are checked as Lido's and
-the check is reported as failed.
+Anyone can deposit with our withdrawal credentials, so an alert may be about a deposit Lido did not make. The
+alert names the module and the operator when the key is among the loaded Lido keys.
 
 The handler is off unless `ENABLED_HANDLERS` lists `deposit`. A head gets 8 seconds for the checks; whatever is not
 checked by then, or fails for any other reason, is reported with `HeadWatcherDepositCheckFailed`.
@@ -43,10 +36,8 @@ checked by then, or fails for any other reason, is reported with `HeadWatcherDep
 | `HeadWatcherDepositWrongWithdrawalCredentialsType` | high     | the validator has our withdrawal credentials, but of the other type (`0x01` vs `0x02`)        |
 | `HeadWatcherDepositCheckFailed`                    | high     | a node did not answer in time or answered something that does not match the block             |
 
-The handler needs the consensus layer and the withdrawal addresses: `VALID_WITHDRAWAL_ADDRESSES`, or, when it is empty,
-the Withdrawal Vault from the Lido Locator (`KEYS_SOURCE=keys_api` with an execution layer). With neither it logs a
-warning once and checks nothing; when the Lido Locator can not be read it sends `HeadWatcherDepositCheckFailed` once and
-checks nothing until it can. `WrongWithdrawalCredentialsType` takes the expected type from the deposit itself, so a
+The handler needs only the consensus layer and `VALID_WITHDRAWAL_ADDRESSES`: without them the watcher does not start,
+and it logs them at startup. `WrongWithdrawalCredentialsType` takes the expected type from the deposit itself, so a
 Lido deposit of the wrong type to a new key is not caught. Signatures are verified with
 [blst](https://github.com/supranational/blst), built from the `vendor/blst` submodule (see below); with the handler
 enabled the watcher checks the bindings on a known deposit at startup and does not start without working ones.
@@ -239,9 +230,9 @@ in an error or a response body (`api_key`, `password`, `client_secret` and the l
 ---
 `VALID_WITHDRAWAL_ADDRESSES` - A comma-separated list of addresses. Triggers a critical alert if a monitored
 execution_request contains a source_address matching any of these addresses. Deposits to `0x01`/`0x02` withdrawal
-credentials of these addresses are checked by the `deposit` handler. If empty, the Withdrawal Vault address is taken
-from the Lido Locator when an execution layer is configured.
-* **Required:** false
+credentials of these addresses are checked by the `deposit` handler. If empty, the other handlers take the Withdrawal
+Vault address from the Lido Locator when an execution layer is configured.
+* **Required:** with the `deposit` handler
 * **Default:** []
 ---
 `DISABLE_UNEXPECTED_EXIT_ALERTS` - A comma-separated list of module indexes for which unexpected exit alerts are

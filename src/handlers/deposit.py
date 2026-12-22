@@ -1,4 +1,5 @@
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -8,6 +9,7 @@ from typing import Any, Callable, Optional, TypeVar
 from unsync import unsync
 from urllib3 import Retry
 
+from src import variables
 from src.alerts.common import CommonAlert
 from src.handlers.handler import WatcherHandler
 from src.handlers.helpers import slot_description, validator_pubkey_link
@@ -19,7 +21,6 @@ from src.providers.consensus.typings import (
     FullBlockInfo,
     PendingDeposit,
 )
-from src.utils.deposit_origin import DepositOriginUnknown, Origin, deposit_origins
 from src.utils.deposit_signature import check_bindings, is_valid_deposit_signature_hex
 from src.utils.execution_requests import ExecutionRequestsContext
 from src.utils.urls import redact_text
@@ -30,6 +31,16 @@ logger = logging.getLogger()
 ETH1_ADDRESS_WITHDRAWAL_PREFIX = '0x01'
 COMPOUNDING_WITHDRAWAL_PREFIX = '0x02'
 WITHDRAWAL_CREDENTIALS_HEX_LENGTH = 66
+ADDRESS_PATTERN = re.compile(r'0x[0-9a-f]{40}')
+
+
+def configured_withdrawal_addresses() -> set[str]:
+    addresses = set(variables.VALID_WITHDRAWAL_ADDRESSES)
+    if not addresses:
+        raise ValueError('The deposit handler needs VALID_WITHDRAWAL_ADDRESSES')
+    if malformed := sorted(a for a in addresses if not ADDRESS_PATTERN.fullmatch(a)):
+        raise ValueError(f'Malformed addresses in VALID_WITHDRAWAL_ADDRESSES: {", ".join(malformed)}')
+    return addresses
 
 
 def withdrawal_credentials_type(withdrawal_credentials: str, addresses: set[str]) -> Optional[str]:
@@ -76,7 +87,7 @@ class DeadlineExceeded(Exception):
 
 
 # Own exceptions: their text has no endpoint in it
-_SAFE_ERRORS = (DepositOriginUnknown, DepositNotInQueue, DeadlineExceeded)
+_SAFE_ERRORS = (DepositNotInQueue, DeadlineExceeded)
 
 
 def _reason(what: str, error: Exception) -> str:
@@ -90,11 +101,6 @@ def _reason(what: str, error: Exception) -> str:
 HEAD_BUDGET_SECONDS = 8.0
 # With less than this left a read is not started
 MIN_READ_SECONDS = 0.5
-# The EL node may not have the block yet: 1 of 40 mainnet heads at 1.7 s into the slot, getLogs itself takes 0.1-0.2 s
-ORIGIN_ATTEMPTS = 2
-ORIGIN_RETRY_DELAY_SECONDS = 1.0
-# A slower failure is a node that hangs rather than one without the block yet
-ORIGIN_FAST_FAILURE_SECONDS = 1.0
 # Measured on a mainnet head: 0.4 s for 150 keys
 REGISTRY_TIMEOUT_SECONDS = 3.0
 REGISTRY_ATTEMPTS = 2
@@ -103,14 +109,6 @@ REGISTRY_RETRY = Retry(
     backoff_factor=0.5,
     status_forcelist=ConsensusClient.HTTP_REQUEST_RETRY_STATUS_FORCELIST,
 )
-
-ORIGIN_LINES = {
-    Origin.LIDO: 'yes',
-    Origin.OTHER: 'no',
-    Origin.UNMATCHED: "unknown, the StakingRouter logs of its transaction do not account for it; checked as Lido's",
-    Origin.UNREAD: "unknown, deposit transactions were not read; checked as Lido's",
-    Origin.NOT_CHECKED: 'not checked, no execution layer',
-}
 
 # A read that outlives the head deadline is left to finish here: a node that hangs costs the head its deadline, not
 # the timeouts of every endpoint. Every read has timeouts of its own, so a left one does not run for long
@@ -175,7 +173,7 @@ def check_queue(
 ) -> list[DepositViolation]:
     """
     Replays the queue of a key that has no validator yet the way `apply_pending_deposit` will. `head` is every deposit
-    of the key applied at this head, whoever made it, and `deposits` are the ones of them to check.
+    of the key applied at this head, whatever its credentials, and `deposits` are the ones of them to check.
     """
     positions = locate(head, entries)
     first_valid = next(
@@ -203,7 +201,6 @@ def check_queue(
 
 @dataclass
 class _Report:
-    origins: dict[str, Origin] = field(default_factory=dict)
     violations: list[DepositViolation] = field(default_factory=list)
     failures: list[CheckFailure] = field(default_factory=list)
     # Deposits with a verdict or a failure that ends their check
@@ -220,7 +217,7 @@ class _Report:
 
 class DepositHandler(WatcherHandler):
     """
-    Checks that every deposit Lido makes to our withdrawal credentials ends up on a validator with them.
+    Checks that every deposit to our withdrawal credentials ends up on a validator with them.
 
     The consensus layer takes the credentials of a validator from the first deposit of its key with a valid
     signature, and turns every later deposit into a top-up. So the history of a key is read from the state the
@@ -232,10 +229,11 @@ class DepositHandler(WatcherHandler):
 
     def __init__(self):
         super().__init__()
-        # At startup rather than at the first Lido deposit to a new key, hours later
+        # At startup rather than at the first deposit to a new key, hours later
         check_bindings()
-        self._no_addresses_reported = False
-        self._addresses_failed = False
+        self._addresses = configured_withdrawal_addresses()
+        # A typo here means that no deposit is ever checked
+        logger.info({"msg": f"Deposits are checked against withdrawal addresses {sorted(self._addresses)}"})
 
     @unsync
     @duration_meter()
@@ -246,11 +244,10 @@ class DepositHandler(WatcherHandler):
             return
         deadline = time.monotonic() + HEAD_BUDGET_SECONDS
 
-        addresses = self._addresses(watcher, ctx, deadline)
-        if not addresses:
-            return
         deposits = [
-            d for d in ctx.deposits if withdrawal_credentials_type(d.withdrawal_credentials, addresses) is not None
+            d
+            for d in ctx.deposits
+            if withdrawal_credentials_type(d.withdrawal_credentials, self._addresses) is not None
         ]
         if not deposits:
             logger.debug({"msg": f"No deposits to our credentials applied at block [{head.message.slot}]"})
@@ -258,81 +255,15 @@ class DepositHandler(WatcherHandler):
 
         report = _Report()
         try:
-            self._origins(watcher, ctx, deposits, deadline, report)
-            if checked := [d for d in deposits if report.origins[d.index] != Origin.OTHER]:
-                self._check(watcher, ctx, checked, addresses, deadline, report)
+            self._check(watcher, ctx, deposits, self._addresses, deadline, report)
         except Exception as e:  # pylint: disable=broad-except
-            unchecked = [d for d in deposits if report.origins.get(d.index) != Origin.OTHER]
-            report.fail('deposits were not checked', e, unchecked)
+            report.fail('deposits were not checked', e, deposits)
 
         for violation in Violation:
             if found := [v for v in report.violations if v.violation == violation]:
-                self._send_alert(watcher, ctx, violation, found, report.origins)
+                self._send_alert(watcher, ctx, violation, found)
         if report.failures:
             self._send_check_failed_alert(watcher, ctx, report.failures)
-
-    def _addresses(self, watcher, ctx: ExecutionRequestsContext, deadline: float) -> set[str]:
-        try:
-            addresses = _before(deadline, lambda: watcher.valid_withdrawal_addresses)
-        except Exception as e:  # pylint: disable=broad-except
-            if self._addresses_failed:
-                logger.warning({"msg": "Withdrawal addresses are still not read", "exception": redact_text(str(e))})
-                return set()
-            # Once until they are read: every block with deposits of anyone would send it otherwise
-            reason = _reason('withdrawal addresses were not read, no deposits are checked until they are', e)
-            self._send_check_failed_alert(watcher, ctx, [CheckFailure(reason, ctx.deposits)])
-            self._addresses_failed = True
-            return set()
-        if self._addresses_failed:
-            logger.info({"msg": f"Withdrawal addresses are read, deposits are checked from block [{ctx.state_slot}]"})
-            self._addresses_failed = False
-
-        if not addresses and not self._no_addresses_reported:
-            logger.warning({"msg": "No withdrawal addresses to check deposits against, deposits are not checked"})
-            self._no_addresses_reported = True
-        return addresses
-
-    @staticmethod
-    def _origins(
-        watcher, ctx: ExecutionRequestsContext, deposits: list[DepositRequest], deadline: float, report: _Report
-    ):
-        for attempt in range(ORIGIN_ATTEMPTS):
-            started = time.monotonic()
-            try:
-                report.origins = _before(deadline, DepositHandler._read_origins, watcher, ctx, deposits)
-                break
-            except Exception as e:  # pylint: disable=broad-except
-                now = time.monotonic()
-                if (
-                    attempt + 1 < ORIGIN_ATTEMPTS
-                    and now - started < ORIGIN_FAST_FAILURE_SECONDS
-                    and now + ORIGIN_RETRY_DELAY_SECONDS + MIN_READ_SECONDS < deadline
-                ):
-                    time.sleep(ORIGIN_RETRY_DELAY_SECONDS)
-                    continue
-                # Checked as Lido's: an alert on someone else's deposit is better than a missed one on ours.
-                # Not finished: the check goes on
-                report.failures.append(
-                    CheckFailure(_reason("deposit transactions were not read, checked as Lido's", e), deposits)
-                )
-                report.origins = {d.index: Origin.UNREAD for d in deposits}
-                return
-
-        for origin in (Origin.OTHER, Origin.UNMATCHED):
-            if found := [d.index for d in deposits if report.origins[d.index] == origin]:
-                logger.info(
-                    {
-                        'msg': f'Deposits to our credentials of origin [{origin.value}] at block [{ctx.state_slot}]',
-                        'deposits': found,
-                    }
-                )
-
-    @staticmethod
-    def _read_origins(watcher, ctx: ExecutionRequestsContext, deposits: list[DepositRequest]) -> dict[str, Origin]:
-        sources = watcher.deposit_log_sources
-        if sources is None:
-            return {d.index: Origin.NOT_CHECKED for d in deposits}
-        return deposit_origins(watcher.execution, sources, ctx.el_block_hash, deposits)
 
     @staticmethod
     def _check(
@@ -407,7 +338,6 @@ class DepositHandler(WatcherHandler):
         ctx: ExecutionRequestsContext,
         violation: Violation,
         violations: list[DepositViolation],
-        origins: dict[str, Origin],
     ):
         if violation == Violation.FRONT_RUN:
             alert = CommonAlert(name="HeadWatcherDepositFrontRun", severity="critical")
@@ -421,9 +351,7 @@ class DepositHandler(WatcherHandler):
                 "**⚠️⚠️⚠️ Deposit to our withdrawal credentials went to a validator with our credentials of another type**"
             )
 
-        description = '\n\n'.join(
-            self._describe(v, watcher.user_keys, origins.get(v.deposit.index, Origin.UNREAD)) for v in violations
-        )
+        description = '\n\n'.join(self._describe(v, watcher.user_keys) for v in violations)
         description += f'\n\n{slot_description(ctx)}'
         self.send_alert(watcher, alert.build_body(summary, description, ADDITIONAL_ALERTMANAGER_LABELS))
 
@@ -439,7 +367,7 @@ class DepositHandler(WatcherHandler):
         self.send_alert(watcher, alert.build_body(summary, description, ADDITIONAL_ALERTMANAGER_LABELS))
 
     @staticmethod
-    def _describe(violation: DepositViolation, keys: dict[str, NamedKey], origin: Origin) -> str:
+    def _describe(violation: DepositViolation, keys: dict[str, NamedKey]) -> str:
         deposit = violation.deposit
         lines = [f'- Pubkey: {validator_pubkey_link(deposit.pubkey, keys)}']
         if key := keys.get(deposit.pubkey):
@@ -452,5 +380,4 @@ class DepositHandler(WatcherHandler):
             )
         lines.append(f'Amount (gwei): {deposit.amount}')
         lines.append(f'Deposit index: {deposit.index}')
-        lines.append(f'Made by Lido: {ORIGIN_LINES[origin]}')
         return '\n'.join(lines)

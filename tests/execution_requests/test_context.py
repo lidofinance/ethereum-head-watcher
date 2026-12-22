@@ -45,15 +45,7 @@ def test_pre_gloas_requests_come_from_the_block_itself(watcher: WatcherStub):
     assert ctx.state_root == block.message.state_root
     assert ctx.consolidations == [consolidation]
     assert ctx.el_block_number == 31
-    assert ctx.el_block_hash is None
     watcher.consensus.get_block_details.assert_not_called()
-
-
-def test_pre_gloas_el_block_hash_is_the_payload_of_the_block(watcher: WatcherStub):
-    block = create_sample_block(consolidations=[sample_consolidation()])
-    block.message.body.execution_payload.block_hash = '0x' + 'ee' * 32
-
-    assert resolve_execution_requests(watcher, block).el_block_hash == '0x' + 'ee' * 32
 
 
 def test_gloas_requests_come_from_the_head_block_itself(watcher: WatcherStub):
@@ -150,7 +142,6 @@ def test_requests_are_kept_when_the_parent_block_can_not_be_read(watcher: Watche
     assert ctx.consolidations == [consolidation]
     assert ctx.request_slot == head.message.slot
     assert ctx.state_slot == head.message.slot
-    assert ctx.el_block_hash == head.message.body.signed_execution_payload_bid.message.parent_block_hash
 
 
 def test_el_block_number_is_resolved_by_the_bid_when_the_parent_payload_was_not_revealed(watcher: WatcherStub):

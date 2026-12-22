@@ -9,7 +9,6 @@ from typing import Optional
 import json_stream.requests
 import sseclient
 from unsync import Unfuture, unsync
-from urllib3 import Retry
 
 from src import variables
 from src.constants import SECONDS_PER_SLOT, SLOTS_PER_EPOCH
@@ -27,7 +26,6 @@ from src.providers.consensus.client import ConsensusClient
 from src.providers.consensus.typings import ChainReorgEvent, FullBlockInfo
 from src.providers.http_provider import NotOkResponse
 from src.utils.decorators import thread_as_daemon
-from src.utils.deposit_origin import DepositLogSources
 from src.utils.execution_requests import (
     ExecutionRequestsContext,
     resolve_execution_requests,
@@ -39,7 +37,6 @@ logger = logging.getLogger()
 
 KEEP_MAX_HANDLED_BLOCKS_COUNT = 96  # Keep only the last 96 slots (3 epochs) for chain reorgs check
 MAX_VALIDATORS_INDEX_FETCH_REQUESTS = 50
-DEPOSIT_LOG_SOURCES_TIMEOUT_SECONDS = 3.0
 
 
 class Watcher:
@@ -305,16 +302,3 @@ class Watcher:
         if not addresses and self.execution:
             addresses = {self.execution.lido_contracts.lido_locator.functions.withdrawalVault().call().lower()}
         return addresses
-
-    @cached_property
-    def deposit_log_sources(self) -> DepositLogSources | None:
-        """Contracts whose logs tell a Lido deposit, None without an execution layer"""
-        if self.execution is None:
-            return None
-        return DepositLogSources(
-            # Read on the first head with a deposit to our credentials, so not with the minutes of the client defaults
-            deposit_contract=self.consensus.get_config_spec(
-                timeout=DEPOSIT_LOG_SOURCES_TIMEOUT_SECONDS, retry_strategy=Retry(total=0)
-            ).DEPOSIT_CONTRACT_ADDRESS,
-            staking_router=self.execution.lido_contracts.lido_locator.functions.stakingRouter().call(),
-        )

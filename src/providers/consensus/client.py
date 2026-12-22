@@ -66,9 +66,9 @@ class ConsensusClient(HTTPProvider):
     API_GET_GENESIS = 'eth/v1/beacon/genesis'
     API_GET_EVENTS = 'eth/v1/events'
 
-    def get_config_spec(self, timeout: Optional[float] = None, retry_strategy: Optional[Retry] = None):
+    def get_config_spec(self):
         """Spec: https://ethereum.github.io/beacon-APIs/#/Config/getSpec"""
-        data, _ = self.get(self.API_GET_SPEC, timeout=timeout, retry_strategy=retry_strategy)
+        data, _ = self.get(self.API_GET_SPEC)
         if not isinstance(data, dict):
             raise ValueError("Expected mapping response from getSpec")
         return BeaconSpecResponse.from_response(**data)
@@ -170,17 +170,17 @@ class ConsensusClient(HTTPProvider):
     ) -> list[Validator]:
         """Spec: https://ethereum.github.io/beacon-APIs/#/Beacon/postStateValidators"""
 
-        # The request only reads, but urllib3 retries no POST unless told to
-        retry = (retry_strategy or self.default_retry_strategy).new(
-            allowed_methods=Retry.DEFAULT_ALLOWED_METHODS | {'POST'}
-        )
+        # The request only reads, but urllib3 retries no POST unless told to. Not for the default strategy: it would
+        # take minutes to get to the next node
+        if retry_strategy is not None:
+            retry_strategy = retry_strategy.new(allowed_methods=Retry.DEFAULT_ALLOWED_METHODS | {'POST'})
         data, _ = self.post(
             self.API_GET_VALIDATORS,
             path_params=(state_id,),
             query_body={'ids': validator_ids},
             force_raise=self.__raise_last_missed_slot_error,
             timeout=timeout,
-            retry_strategy=retry,
+            retry_strategy=retry_strategy,
         )
         if not isinstance(data, list):
             raise ValueError("Expected list response from postStateValidators")
