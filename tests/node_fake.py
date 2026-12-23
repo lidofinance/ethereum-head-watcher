@@ -73,6 +73,11 @@ class BeaconNodeFake:
         self.withdrawal_credentials: dict[str, str] = {}
         # Statuses to answer the next postStateValidators requests with before the data, one each.
         self.post_validators_statuses: list[int] = []
+        # Endpoints that never answer, by the end of their path; `stop` lets go of them.
+        self.hanging: tuple[str, ...] = ()
+        # Endpoints that answer 200 and drop the connection halfway through the body.
+        self.truncated: tuple[str, ...] = ()
+        self._stopped = threading.Event()
         self._server = ThreadingHTTPServer(('127.0.0.1', 0), self._handler_class())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -86,6 +91,7 @@ class BeaconNodeFake:
         return self
 
     def stop(self):
+        self._stopped.set()
         self._server.shutdown()
         self._server.server_close()
 
@@ -100,10 +106,19 @@ class BeaconNodeFake:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler's spelling
                 fake.user_agents.append(self.headers.get('User-Agent', ''))
+                if self._hangs():
+                    return
                 payload = fake.respond_to(urlparse(self.path).path)
                 if payload is None:
                     self.send_response(404)
                     self.end_headers()
+                    return
+                if self.path.endswith(fake.truncated):
+                    body = json.dumps(payload).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body[: len(body) // 2])
                     return
                 send_json(self, payload)
 
@@ -111,6 +126,8 @@ class BeaconNodeFake:
                 fake.user_agents.append(self.headers.get('User-Agent', ''))
                 length = int(self.headers.get('Content-Length', 0))
                 body = json.loads(self.rfile.read(length) or b'{}')
+                if self._hangs():
+                    return
                 if fake.post_validators_statuses:
                     fake.requests['POST states/{state}/validators'] += 1
                     self.send_response(fake.post_validators_statuses.pop(0))
@@ -123,6 +140,9 @@ class BeaconNodeFake:
                     self.end_headers()
                     return
                 send_json(self, payload)
+
+            def _hangs(self) -> bool:
+                return self.path.endswith(fake.hanging) and fake._stopped.wait()  # pylint: disable=protected-access
 
             def log_message(self, *args):
                 pass

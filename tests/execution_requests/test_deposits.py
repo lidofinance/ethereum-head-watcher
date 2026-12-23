@@ -1,6 +1,6 @@
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from secrets import token_bytes
 from unittest.mock import MagicMock
 
@@ -10,6 +10,9 @@ import pytest
 from src import variables
 from src.handlers import deposit as deposit_module
 from src.handlers.deposit import (
+    HEAD_BUDGET_SECONDS,
+    MIN_READ_SECONDS,
+    QUEUE_TIMEOUT_SECONDS,
     REGISTRY_TIMEOUT_SECONDS,
     DepositHandler,
     withdrawal_credentials_type,
@@ -408,16 +411,6 @@ def test_node_ignoring_the_ids_filter_fails_the_check(watcher: WatcherStub, key:
     assert alert.labels.alertname.startswith(CHECK_FAILED)
 
 
-def test_registry_is_read_with_a_short_timeout(watcher: WatcherStub, key: Key, lido_wc: str):
-    watcher.consensus.post_validators_by_ids.return_value = [registered(key, lido_wc)]
-
-    handle(watcher, [key.deposit(lido_wc)])
-
-    kwargs = watcher.consensus.post_validators_by_ids.call_args.kwargs
-    assert 0 < kwargs['timeout'] <= REGISTRY_TIMEOUT_SECONDS <= 5
-    assert kwargs['retry_strategy'].total == 1
-
-
 def test_registered_and_queued_keys_in_one_block(watcher: WatcherStub, lido_wc: str, foreign_wc: str):
     stolen, burnt, fine = Key.random(), Key.random(), Key.random()
     burnt_deposit = burnt.deposit(lido_wc, index=2, valid=False)
@@ -603,8 +596,6 @@ def test_hanging_read_fails_the_check_by_the_deadline(
     handle(watcher, [key.deposit(lido_wc, index=4)])
 
     assert time.monotonic() - started < 2
-    # Both attempts of the registry read fit into what is left
-    assert watcher.consensus.post_validators_by_ids.call_args.kwargs['timeout'] <= 1.0 / 2
     [alert] = watcher.alertmanager.sent_alerts
     assert alert.labels.alertname.startswith(CHECK_FAILED)
     assert 'validator registry was not read (no answer within the 1.0 s budget of the head)' in (
@@ -631,11 +622,36 @@ def test_stage_without_time_left_is_not_started(
     )
 
 
-def test_reads_get_what_is_left_of_the_budget(watcher: WatcherStub, key: Key, lido_wc: str):
+def test_two_attempts_of_both_reads_fit_the_budget():
+    assert 2 * (REGISTRY_TIMEOUT_SECONDS + QUEUE_TIMEOUT_SECONDS) + MIN_READ_SECONDS <= HEAD_BUDGET_SECONDS
+
+
+@pytest.mark.parametrize('hosts, retries', [(['a'], 1), (['a', 'b'], 0)])
+def test_second_attempt_is_made_only_without_another_node(watcher: WatcherStub, key: Key, lido_wc: str, hosts, retries):
     deposit = key.deposit(lido_wc)
+    watcher.consensus.hosts = hosts
     watcher.consensus.get_pending_deposits.return_value = [queued(deposit)]
 
     handle(watcher, [deposit])
 
-    assert 0 < watcher.consensus.get_pending_deposits.call_args.kwargs['budget_seconds'] <= 8
-    assert 0 < watcher.consensus.post_validators_by_ids.call_args.kwargs['timeout'] <= 8 / 2
+    registry = watcher.consensus.post_validators_by_ids.call_args.kwargs
+    queue = watcher.consensus.get_pending_deposits.call_args.kwargs
+    assert registry['timeout'] == REGISTRY_TIMEOUT_SECONDS
+    assert queue['timeout'] == QUEUE_TIMEOUT_SECONDS
+    assert [registry['retry_strategy'].total, queue['retry_strategy'].total] == [retries, retries]
+
+
+def test_hanging_first_node_leaves_time_for_the_second(watcher: WatcherStub, key: Key, lido_wc: str, foreign_wc: str):
+    thief, deposit = key.deposit(foreign_wc, amount=1 * ETH), key.deposit(lido_wc, index=1)
+    hanging, healthy = BeaconNodeFake().start(), BeaconNodeFake().start()
+    hanging.hanging = ('/validators', '/pending_deposits')
+    healthy.pending_deposits = [asdict(queued(thief)), asdict(queued(deposit))]
+    watcher.consensus = ConsensusClient([hanging.url, healthy.url])
+    try:
+        handle(watcher, [deposit])
+    finally:
+        hanging.stop()
+        healthy.stop()
+
+    [alert] = watcher.alertmanager.sent_alerts
+    assert alert.labels.alertname.startswith(FRONT_RUN)

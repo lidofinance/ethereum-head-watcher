@@ -34,6 +34,7 @@ class AlertmanagerStub:
 
 class ConsensusClientStub:
     def __init__(self):
+        self.hosts = ['http://node']
         self.get_validators = MagicMock(return_value=[])
         self.get_pending_consolidations = MagicMock(return_value=[])
         self.get_pending_deposits = MagicMock(return_value=[])

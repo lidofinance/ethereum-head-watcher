@@ -101,14 +101,21 @@ def _reason(what: str, error: Exception) -> str:
 HEAD_BUDGET_SECONDS = 8.0
 # With less than this left a read is not started
 MIN_READ_SECONDS = 0.5
+# Per attempt. With both reads done by two attempts, on two nodes or on the only one, it is 7 s at worst.
 # Measured on a mainnet head: 0.4 s for 150 keys
-REGISTRY_TIMEOUT_SECONDS = 3.0
-REGISTRY_ATTEMPTS = 2
-REGISTRY_RETRY = Retry(
-    total=REGISTRY_ATTEMPTS - 1,
-    backoff_factor=0.5,
-    status_forcelist=ConsensusClient.HTTP_REQUEST_RETRY_STATUS_FORCELIST,
-)
+REGISTRY_TIMEOUT_SECONDS = 1.5
+# Mainnet, December 2026: 3.4k entries, 1.5 MB, read in 0.2 s
+QUEUE_TIMEOUT_SECONDS = 2.0
+
+
+def _retry(consensus: ConsensusClient) -> Retry:
+    """One attempt per node, so that a hanging one leaves time for the next; a second one only without a next node"""
+    return Retry(
+        total=1 if len(consensus.hosts) == 1 else 0,
+        backoff_factor=0.5,
+        status_forcelist=ConsensusClient.HTTP_REQUEST_RETRY_STATUS_FORCELIST,
+    )
+
 
 # A read that outlives the head deadline is left to finish here: a node that hangs costs the head its deadline, not
 # the timeouts of every endpoint. Every read has timeouts of its own, so a left one does not run for long
@@ -279,7 +286,7 @@ class DepositHandler(WatcherHandler):
             by_pubkey.setdefault(deposit.pubkey.lower(), []).append(deposit)
 
         try:
-            registered = _before(deadline, DepositHandler._read_registry, watcher, ctx, list(by_pubkey), deadline)
+            registered = _before(deadline, DepositHandler._read_registry, watcher, ctx, list(by_pubkey))
         except Exception as e:  # pylint: disable=broad-except
             report.fail('validator registry was not read', e, deposits)
             return
@@ -296,9 +303,11 @@ class DepositHandler(WatcherHandler):
         try:
             queue = _before(
                 deadline,
-                lambda: watcher.consensus.get_pending_deposits(
-                    ctx.state_root, set(unregistered), budget_seconds=max(deadline - time.monotonic(), 0)
-                ),
+                watcher.consensus.get_pending_deposits,
+                ctx.state_root,
+                set(unregistered),
+                timeout=QUEUE_TIMEOUT_SECONDS,
+                retry_strategy=_retry(watcher.consensus),
             )
         except Exception as e:  # pylint: disable=broad-except
             report.fail('pending deposits queue was not read', e, [d for p in unregistered for d in by_pubkey[p]])
@@ -321,12 +330,11 @@ class DepositHandler(WatcherHandler):
                 report.fail('pending deposits queue was not replayed', e, by_pubkey[pubkey])
 
     @staticmethod
-    def _read_registry(watcher, ctx: ExecutionRequestsContext, pubkeys: list[str], deadline: float) -> dict[str, str]:
+    def _read_registry(watcher, ctx: ExecutionRequestsContext, pubkeys: list[str]) -> dict[str, str]:
         """Credentials of the registered keys"""
-        timeout = min(REGISTRY_TIMEOUT_SECONDS, (deadline - time.monotonic()) / REGISTRY_ATTEMPTS)
         # POST: a batch of deposits can carry a hundred keys and more, too long for the query of a GET
         validators = watcher.consensus.post_validators_by_ids(
-            ctx.state_root, pubkeys, timeout=timeout, retry_strategy=REGISTRY_RETRY
+            ctx.state_root, pubkeys, timeout=REGISTRY_TIMEOUT_SECONDS, retry_strategy=_retry(watcher.consensus)
         )
         if len(validators) > len(pubkeys):
             raise ValueError(f'{len(validators)} validators returned for {len(pubkeys)} keys')

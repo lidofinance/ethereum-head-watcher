@@ -39,11 +39,18 @@ def test_empty_queue(node):
     assert not ConsensusClient([node.url]).get_pending_deposits('head', {OURS})
 
 
-def test_a_read_over_the_budget_fails(node):
-    node.pending_deposits = [entry(OTHER, str(i)) for i in range(100)]
+def test_second_node_is_asked_when_the_first_drops_the_body(node):
+    node.pending_deposits = [entry(OURS, '1')]
+    broken = BeaconNodeFake().start()
+    broken.pending_deposits = [entry(OURS, '1')]
+    broken.truncated = ('/pending_deposits',)
+    try:
+        entries = ConsensusClient([broken.url, node.url]).get_pending_deposits('head', {OURS}, timeout=2)
+    finally:
+        broken.stop()
 
-    with pytest.raises(TimeoutError):
-        ConsensusClient([node.url]).get_pending_deposits('head', {OURS}, budget_seconds=0)
+    assert [e.amount for e in entries] == ['1']
+    assert broken.requests['states/{state}/pending_deposits'] == 1
 
 
 def test_post_of_validators_is_retried_with_the_strategy_of_the_caller(node):
