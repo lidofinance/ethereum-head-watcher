@@ -45,7 +45,10 @@ class Watcher:
         self.consensus: ConsensusClient = ConsensusClient(variables.CONSENSUS_CLIENT_URI)
         self.keys_source: BaseSource = keys_source
         self.alertmanager: AlertmanagerClient = AlertmanagerClient(variables.ALERTMANAGER_URI)
-        self.genesis_time: int = int(self.consensus.get_genesis().genesis_time)
+        genesis = self.consensus.get_genesis()
+        self.genesis_time: int = int(genesis.genesis_time)
+        # Deposit signatures are made over the genesis fork version, whatever fork the chain is at
+        self.genesis_fork_version: bytes = bytes.fromhex(genesis.genesis_fork_version.removeprefix('0x'))
         self.handlers: list[WatcherHandler] = handlers
         # Tasks
         self.validators_updater: Unfuture = None
