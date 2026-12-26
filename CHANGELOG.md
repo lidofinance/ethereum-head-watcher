@@ -1,4 +1,20 @@
-# [0.9.0](https://github.com/lidofinance/ethereum-head-watcher/compare/0.8.0...0.9.0) (2026-11-15)
+# [0.10.0](https://github.com/lidofinance/ethereum-head-watcher/compare/0.9.0...0.10.0) (2026-12-26)
+
+
+### Bug Fixes
+
+* keep HTTP sessions so requests reuse connections ([#167](https://github.com/lidofinance/ethereum-head-watcher/issues/167)) ([b3ee8af](https://github.com/lidofinance/ethereum-head-watcher/commit/b3ee8afcc6e8efe0b5569c73610881d9e2fed8ec))
+
+
+### Features
+
+* group alerts about problems with consolidations ([#169](https://github.com/lidofinance/ethereum-head-watcher/issues/169)) ([8ef5280](https://github.com/lidofinance/ethereum-head-watcher/commit/8ef5280797259e099f0fe101654d38704cd6da8f))
+* incremental validator index refresh ([de9ddd0](https://github.com/lidofinance/ethereum-head-watcher/commit/de9ddd0b2abb6667cd17175eed434390ba7cac68))
+* **VROOM-835:** alert on Lido deposits that do not end up on a validator with Lido withdrawal credentials ([#166](https://github.com/lidofinance/ethereum-head-watcher/issues/166)) ([eeb8187](https://github.com/lidofinance/ethereum-head-watcher/commit/eeb81870003f745697c24555871c055228a54dd1))
+
+
+
+# [0.9.0](https://github.com/lidofinance/ethereum-head-watcher/compare/0.8.0...0.9.0) (2026-11-16)
 
 
 ### Bug Fixes
@@ -179,22 +195,6 @@
 * incorrect curl version ([4641d9a](https://github.com/lidofinance/ethereum-head-watcher/commit/4641d9a6bcbaaa521524c05d29feec9206a1546b))
 * incorrect curl version ([412b786](https://github.com/lidofinance/ethereum-head-watcher/commit/412b7865d18204c2b2ad77f194ae8f441d54dde5))
 * incorrect env variable name ([3c6124a](https://github.com/lidofinance/ethereum-head-watcher/commit/3c6124ac22b37a311290e1fc43cba6333ee4cc48))
-
-
-
-# [0.2.0](https://github.com/lidofinance/ethereum-head-watcher/compare/0.1.0...0.2.0) (2023-09-07)
-
-
-### Bug Fixes
-
-* isort ([6fbbc5b](https://github.com/lidofinance/ethereum-head-watcher/commit/6fbbc5b5644b215f968857760a920ee06c0953f5))
-* mypy ([a8d3948](https://github.com/lidofinance/ethereum-head-watcher/commit/a8d3948ea00b75e96dc669aed6cb97658997f27b))
-* test ([f0e1201](https://github.com/lidofinance/ethereum-head-watcher/commit/f0e120169c24816dde80727fb2ec8f7691dd0447))
-
-
-### Features
-
-* custom validators list ([fb81bcb](https://github.com/lidofinance/ethereum-head-watcher/commit/fb81bcb7f1255ac5ecd37dc07b275cf31a5445f5))
 
 
 
