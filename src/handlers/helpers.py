@@ -2,12 +2,12 @@ from src.keys_source.base_source import NamedKey
 from src.utils.execution_requests import ExecutionRequestsContext
 from src.variables import NETWORK_NAME
 
-BEACONCHAIN_URL_TEMPLATE = "[{0}](https://{1}.beaconcha.in/slot/{0})"
+BEACONCHAIN_URL_TEMPLATE = "[{0}](https://{1}.beaconcha.in/slot/{2})"
 BEACONCHAIN_VALIDATOR_URL_TEMPLATE = "[{0}](https://{1}.beaconcha.in/validator/{2})"
 
 
-def beaconchain(slot) -> str:
-    return BEACONCHAIN_URL_TEMPLATE.format(slot, NETWORK_NAME)
+def beaconchain(slot, title: str | None = None) -> str:
+    return BEACONCHAIN_URL_TEMPLATE.format(title or slot, NETWORK_NAME, slot)
 
 
 def validator_link(title: str, pubkey: str) -> str:

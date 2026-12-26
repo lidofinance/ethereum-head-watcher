@@ -51,6 +51,7 @@ class WatcherStub:
     keys_source: BaseSource
     handled_blocks: list
     execution: object
+    genesis_time: int
     genesis_fork_version: bytes
 
     def __init__(
@@ -68,6 +69,7 @@ class WatcherStub:
         self.keys_source = keys_source or {}
         self.handled_blocks = []
         self.execution = None
+        self.genesis_time = 1606824023
         self.genesis_fork_version = bytes(4)
 
     def execution_requests(self, head: FullBlockInfo) -> ExecutionRequestsContext:

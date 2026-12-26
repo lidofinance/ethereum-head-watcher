@@ -78,10 +78,15 @@ services:
       - 9093
 
   alertmanager-discord:
-    image: lidofinance/alertmanager-discord:2.3.0
+    image: lidofinance/alertmanager-discord:2.11.0
     platform: linux/x86_64
     container_name: alertmanager-discord
     restart: unless-stopped
+    environment:
+      # Shows alerts with `field_name` as a table; the limits keep a message within the 6000 characters of Discord
+      - WORKING_MODE=alternative
+      - MAX_EMBEDS_LENGTH=2
+      - MAX_FIELDS_LENGTH=7
     networks:
       - head-watcher
     expose:

@@ -1,12 +1,14 @@
 global:
   resolve_timeout: 60m
 route:
-  group_by: ['alertname']
+  # `hour` is only on the alerts that come in series, see "Alerts in series" in README.md
+  group_by: ['alertname', 'hour']
   receiver: empty
   routes:
     - receiver: discord_webhook_mainnet
       group_wait: 100ms
-      group_interval: 100ms
+      # Has to be shorter than the 15 minutes such an alert stays active
+      group_interval: 10m
       repeat_interval: 1h
       matchers:
         - network="mainnet"
