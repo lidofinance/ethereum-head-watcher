@@ -42,6 +42,29 @@ Lido deposit of the wrong type to a new key is not caught. Signatures are verifi
 [blst](https://github.com/supranational/blst), built from the `vendor/blst` submodule (see below); with the handler
 enabled the watcher checks the bindings on a known deposit at startup and does not start without working ones.
 
+## Alerts in series
+
+A block has at most two consolidation requests, so a batch of 50 validators takes 25 slots in a row, and a problem with
+the batch is found in every one of them. For people to be called once and not 25 times, these alerts are made to be
+grouped:
+
+| Alert                                     | When                                                                                  |
+|-------------------------------------------|---------------------------------------------------------------------------------------|
+| `HeadWatcherConsolidationCLRejected`      | the consensus layer ignored the request; the likely reasons are in the same alert     |
+| `HeadWatcherConsolidationOverDeposit`     | an accepted request adds up to more than 2049 ETH                                     |
+| `HeadWatcherConsolidationInvalidStatus`   | the validators of an accepted request are not `active_exiting` and `active_ongoing`   |
+| `HeadWatcherConsolidationRequestedToExit` | VEBO requested one of the validators of an accepted request to exit                   |
+
+- The name has no timestamp, unlike in all other alerts. The alerts are told apart by the `slot` label, and `hour`, the
+  UTC hour of the slot, is there to group by.
+- They stay active for 15 minutes. `group_interval` in Alertmanager has to be shorter, or the slots are not in the next
+  message.
+- The slot is in `field_name` and `field_value`, which `alertmanager-discord` makes a row of a table. For Discord it
+  needs `WORKING_MODE=alternative`.
+
+With `group_by: [alertname, hour]` and `group_interval: 10m`, as in `docker/alertmanager/alertmanager.yml`, the first slot
+is reported at once and the rest of the series every 10 minutes.
+
 ## Run via docker to monitor Lido validators
 
 1. Copy `.env.example` to `.env` and fill it with your values

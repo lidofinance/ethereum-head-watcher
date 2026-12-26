@@ -1,16 +1,21 @@
 import logging
+from collections import defaultdict
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Optional
 
 from unsync import unsync
 
 from src.alerts.common import CommonAlert
+from src.constants import SECONDS_PER_SLOT
 from src.handlers.handler import WatcherHandler
-from src.handlers.helpers import slot_description, validator_pubkey_link
+from src.handlers.helpers import beaconchain, slot_description, validator_pubkey_link
 from src.metrics.prometheus.duration_meter import duration_meter
 from src.providers.consensus.typings import (
     ConsolidationRequest,
     FullBlockInfo,
+    PendingConsolidation,
+    Validator,
     ValidatorStatus,
 )
 from src.utils.execution_requests import ExecutionRequestsContext
@@ -20,37 +25,26 @@ from src.variables import ADDITIONAL_ALERTMANAGER_LABELS
 logger = logging.getLogger()
 
 
-@dataclass
-class OverDepositConsolidation:
-    source_address: str
-    source_index: int
-    source_pubkey: str
-    source_balance: int
-    target_index: int
-    target_pubkey: str
-    target_balance: int
+# Slack refuses a message with more than 10,000 characters in its tables, and the bridge puts up to 50 slots into a table:
+# 200 characters per row, 15 of which are the row number and the slot
+MAX_SLOT_DETAILS_LENGTH = 185
 
 
 @dataclass
-class InvalidStatusConsolidation:
-    source_address: str
-    source_index: int
-    source_pubkey: str
-    source_status: ValidatorStatus
-    source_exit_epoch: int
-    target_index: int
-    target_pubkey: str
-    target_status: ValidatorStatus
-    target_exit_epoch: int
+class CheckedConsolidation:
+    source_operator: str
+    source_index: str
+    target_operator: str
+    target_index: str
+    accepted: bool
+    # Problems of each kind in words, empty when there are none
+    unexpected_status: list[str]
+    requested_to_exit: list[str]
+    over_deposit: list[str]
 
-
-@dataclass
-class RequestedToExitConsolidation:
-    source_address: str
-    source_index: int
-    source_pubkey: str
-    target_index: int
-    target_pubkey: str
+    @property
+    def problems(self) -> str:
+        return ', '.join(self.unexpected_status + self.requested_to_exit + self.over_deposit)
 
 
 class ConsolidationHandler(WatcherHandler):
@@ -127,81 +121,61 @@ class ConsolidationHandler(WatcherHandler):
 
         all_exit_indexes = set().union(*self.last_requested_exit_indexes.values())
 
-        over_deposit_consolidations = []
-        invalid_status_consolidations = []
-        rejected_consolidations = []
-        requested_to_exit_consolidations = []
+        checked = [
+            self._check_consolidation(watcher, c, validators, pending_consolidations, all_exit_indexes)
+            for c in consolidations
+        ]
+        accepted = [c for c in checked if c.accepted]
 
-        for consolidation in consolidations:
-            source_validator = next((v for v in validators if v.validator.pubkey == consolidation.source_pubkey), None)
-            target_validator = next((v for v in validators if v.validator.pubkey == consolidation.target_pubkey), None)
+        if over_deposit := [c for c in accepted if c.over_deposit]:
+            self._send_over_deposit(watcher, ctx, over_deposit)
+        if invalid_status := [c for c in accepted if c.unexpected_status]:
+            self._send_invalid_status(watcher, ctx, invalid_status)
+        # Nothing came of a rejected request, so its problems are only the likely reasons and do not need their own alerts
+        if rejected := [c for c in checked if not c.accepted]:
+            self._send_rejected(watcher, ctx, rejected)
+        if requested_to_exit := [c for c in accepted if c.requested_to_exit]:
+            self._send_requested_to_exit(watcher, ctx, requested_to_exit)
 
-            if source_validator is None:
-                raise ValueError(f'Unknown source validator pubkey: {consolidation.source_pubkey}')
-            if target_validator is None:
-                raise ValueError(f'Unknown target validator pubkey: {consolidation.target_pubkey}')
+    @staticmethod
+    def _check_consolidation(
+        watcher,
+        consolidation: ConsolidationRequest,
+        validators: list[Validator],
+        pending_consolidations: list[PendingConsolidation],
+        exit_indexes: set[int],
+    ) -> CheckedConsolidation:
+        source = next((v for v in validators if v.validator.pubkey == consolidation.source_pubkey), None)
+        target = next((v for v in validators if v.validator.pubkey == consolidation.target_pubkey), None)
 
-            if int(source_validator.balance) + int(target_validator.balance) > 2049000000000:
-                over_deposit_consolidations.append(
-                    OverDepositConsolidation(
-                        source_address=consolidation.source_address,
-                        source_index=int(source_validator.index),
-                        source_pubkey=consolidation.source_pubkey,
-                        source_balance=int(source_validator.balance),
-                        target_index=int(target_validator.index),
-                        target_pubkey=consolidation.target_pubkey,
-                        target_balance=int(target_validator.balance),
-                    )
-                )
+        if source is None:
+            raise ValueError(f'Unknown source validator pubkey: {consolidation.source_pubkey}')
+        if target is None:
+            raise ValueError(f'Unknown target validator pubkey: {consolidation.target_pubkey}')
 
-            if (
-                source_validator.status != ValidatorStatus.ACTIVE_EXITING
-                or target_validator.status != ValidatorStatus.ACTIVE_ONGOING
-            ):
-                invalid_status_consolidations.append(
-                    InvalidStatusConsolidation(
-                        source_address=consolidation.source_address,
-                        source_index=int(source_validator.index),
-                        source_pubkey=consolidation.source_pubkey,
-                        source_status=source_validator.status,
-                        source_exit_epoch=int(source_validator.validator.exit_epoch),
-                        target_index=int(target_validator.index),
-                        target_pubkey=consolidation.target_pubkey,
-                        target_status=target_validator.status,
-                        target_exit_epoch=int(target_validator.validator.exit_epoch),
-                    )
-                )
+        accepted = any(
+            pc.source_index == source.index and pc.target_index == target.index for pc in pending_consolidations
+        )
 
-            pending_consolidation = next(
-                (
-                    pc
-                    for pc in pending_consolidations
-                    if pc.source_index == source_validator.index and pc.target_index == target_validator.index
-                ),
-                None,
-            )
-            if pending_consolidation is None:
-                rejected_consolidations.append(consolidation)
+        # An accepted request makes its source exit, a rejected one leaves both validators as they were
+        source_status = ValidatorStatus.ACTIVE_EXITING if accepted else ValidatorStatus.ACTIVE_ONGOING
+        sides = (('source', source, source_status), ('target', target, ValidatorStatus.ACTIVE_ONGOING))
 
-            if int(source_validator.index) in all_exit_indexes or int(target_validator.index) in all_exit_indexes:
-                requested_to_exit_consolidations.append(
-                    RequestedToExitConsolidation(
-                        source_address=consolidation.source_address,
-                        source_index=int(source_validator.index),
-                        source_pubkey=consolidation.source_pubkey,
-                        target_index=int(target_validator.index),
-                        target_pubkey=consolidation.target_pubkey,
-                    )
-                )
+        source_balance, target_balance = int(source.balance), int(target.balance)
+        over_deposit = []
+        if source_balance + target_balance > 2049000000000:
+            over_deposit.append(f'{source_balance / 10**9:.2f} + {target_balance / 10**9:.2f} ETH')
 
-        if over_deposit_consolidations:
-            self._send_over_deposit(watcher, ctx, over_deposit_consolidations)
-        if invalid_status_consolidations:
-            self._send_invalid_status(watcher, ctx, invalid_status_consolidations)
-        if rejected_consolidations:
-            self._send_rejected(watcher, ctx, rejected_consolidations)
-        if requested_to_exit_consolidations:
-            self._send_requested_to_exit(watcher, ctx, requested_to_exit_consolidations)
+        return CheckedConsolidation(
+            source_operator=watcher.user_keys[consolidation.source_pubkey].operatorName,
+            source_index=source.index,
+            target_operator=watcher.user_keys[consolidation.target_pubkey].operatorName,
+            target_index=target.index,
+            accepted=accepted,
+            unexpected_status=[f'{side} {v.status}' for side, v, expected in sides if v.status != expected],
+            requested_to_exit=[f'{side} exit requested by VEBO' for side, v, _ in sides if int(v.index) in exit_indexes],
+            over_deposit=over_deposit,
+        )
 
     def _send_withdrawals_address(self, watcher, ctx, consolidations: list[ConsolidationRequest]):
         alert = CommonAlert(name="HeadWatcherConsolidationSourceWithdrawalAddress", severity="critical")
@@ -246,43 +220,60 @@ class ConsolidationHandler(WatcherHandler):
         )
         self._send_alert(watcher, ctx, alert, summary, consolidations)
 
-    def _send_rejected(self, watcher, ctx, consolidations: list[ConsolidationRequest]):
+    def _send_rejected(self, watcher, ctx: ExecutionRequestsContext, consolidations: list[CheckedConsolidation]):
         alert = CommonAlert(name="HeadWatcherConsolidationCLRejected", severity="critical")
-        summary = "**🚨🚨🚨 Validator consolidation was rejected on CL**"
-        self._send_alert(watcher, ctx, alert, summary, consolidations, ADDITIONAL_ALERTMANAGER_LABELS)
+        summary = "**Slots with validator consolidations rejected on CL**"
+        description = (
+            "The consensus layer ignored these requests, the stake stays on the source validators. "
+            "Likely reasons are in brackets."
+        )
+        self._send_grouped_alert(watcher, ctx, alert, "🚨🚨🚨", summary, description, consolidations)
 
-    def _send_over_deposit(
-        self, watcher, ctx: ExecutionRequestsContext, consolidations: list[OverDepositConsolidation]
-    ):
+    def _send_over_deposit(self, watcher, ctx: ExecutionRequestsContext, consolidations: list[CheckedConsolidation]):
         alert = CommonAlert(name="HeadWatcherConsolidationOverDeposit", severity="critical")
-        summary = "**⚠️⚠️⚠️ Total balance of source and target validators during consolidation is greater than 2049 ETH**"
-        description = '\n\n'.join(
-            self._describe_over_deposit_consolidation(c, watcher.user_keys) for c in consolidations
-        )
-        description += f'\n\n{slot_description(ctx)}'
-        self.send_alert(watcher, alert.build_body(summary, description, ADDITIONAL_ALERTMANAGER_LABELS))
+        summary = "**Slots with consolidations that add up to more than 2049 ETH**"
+        description = "The consensus layer accepted these requests. Source and target balances are in brackets."
+        self._send_grouped_alert(watcher, ctx, alert, "⚠️⚠️⚠️", summary, description, consolidations)
 
-    def _send_invalid_status(
-        self, watcher, ctx: ExecutionRequestsContext, consolidations: list[InvalidStatusConsolidation]
-    ):
+    def _send_invalid_status(self, watcher, ctx: ExecutionRequestsContext, consolidations: list[CheckedConsolidation]):
         alert = CommonAlert(name="HeadWatcherConsolidationInvalidStatus", severity="critical")
-        summary = "**⚠️⚠️⚠️ Attempt to consolidate validators in unexpected status (source must be active_exiting, target must be active_ongoing)**"
-        description = '\n\n'.join(
-            self._describe_invalid_status_consolidation(c, watcher.user_keys) for c in consolidations
+        summary = "**Slots with consolidations of validators in unexpected status**"
+        description = (
+            "The consensus layer accepted these requests. Source must be active_exiting, target must be active_ongoing."
         )
-        description += f'\n\n{slot_description(ctx)}'
-        self.send_alert(watcher, alert.build_body(summary, description, ADDITIONAL_ALERTMANAGER_LABELS))
+        self._send_grouped_alert(watcher, ctx, alert, "⚠️⚠️⚠️", summary, description, consolidations)
 
     def _send_requested_to_exit(
-        self, watcher, ctx: ExecutionRequestsContext, consolidations: list[RequestedToExitConsolidation]
+        self, watcher, ctx: ExecutionRequestsContext, consolidations: list[CheckedConsolidation]
     ):
         alert = CommonAlert(name="HeadWatcherConsolidationRequestedToExit", severity="critical")
-        summary = "**⚠️⚠️⚠️ Attempt to consolidate validators that were requested to exit by VEBO**"
-        description = '\n\n'.join(
-            self._describe_requested_to_exit_consolidation(c, watcher.user_keys) for c in consolidations
+        summary = "**Slots with consolidations of validators that were requested to exit by VEBO**"
+        description = "The consensus layer accepted these requests."
+        self._send_grouped_alert(watcher, ctx, alert, "⚠️⚠️⚠️", summary, description, consolidations)
+
+    def _send_grouped_alert(
+        self,
+        watcher,
+        ctx: ExecutionRequestsContext,
+        alert: CommonAlert,
+        emoji: str,
+        summary: str,
+        description: str,
+        consolidations: list[CheckedConsolidation],
+    ) -> None:
+        """
+        A block has at most two consolidation requests, so a batch of an operator takes dozens of slots in a row and
+        would call people as many times
+        """
+        slot = ctx.request_slot
+        slot_time = datetime.fromtimestamp(watcher.genesis_time + int(slot) * SECONDS_PER_SLOT, timezone.utc)
+        details = self._describe_slot(slot, consolidations)
+        self.send_alert(
+            watcher,
+            alert.build_grouped_body(
+                emoji, summary, description, slot, slot_time, details, ADDITIONAL_ALERTMANAGER_LABELS
+            ),
         )
-        description += f'\n\n{slot_description(ctx)}'
-        self.send_alert(watcher, alert.build_body(summary, description, ADDITIONAL_ALERTMANAGER_LABELS))
 
     def _send_alert(
         self,
@@ -308,46 +299,25 @@ class ConsolidationHandler(WatcherHandler):
         )
 
     @staticmethod
-    def _describe_over_deposit_consolidation(consolidation: OverDepositConsolidation, keys):
-        return '\n'.join(
-            [
-                f'- Request source address: {consolidation.source_address}',
-                f'Source index: {consolidation.source_index}',
-                f'Source pubkey: {validator_pubkey_link(consolidation.source_pubkey, keys)}',
-                f'Source balance (gwei): {consolidation.source_balance}',
-                f'Target index: {consolidation.target_index}',
-                f'Target pubkey: {validator_pubkey_link(consolidation.target_pubkey, keys)}',
-                f'Target balance (gwei): {consolidation.target_balance}',
-            ]
-        )
+    def _describe_slot(slot: str, consolidations: list[CheckedConsolidation]) -> str:
+        """`HashKey Cloud 877971, 877970 → HashKey Cloud-PTO 2372127 (source exit requested by VEBO) [explorer](...)`"""
+        sources = defaultdict(list)
+        for c in consolidations:
+            sources[(c.source_operator, c.target_operator, c.target_index, c.problems)].append(c.source_index)
 
-    @staticmethod
-    def _describe_invalid_status_consolidation(consolidation: InvalidStatusConsolidation, keys):
-        return '\n'.join(
-            [
-                f'- Request source address: {consolidation.source_address}',
-                f'Source index: {consolidation.source_index}',
-                f'Source pubkey: {validator_pubkey_link(consolidation.source_pubkey, keys)}',
-                f'Source status: {consolidation.source_status}',
-                f'Source exit epoch: {consolidation.source_exit_epoch}',
-                f'Target index: {consolidation.target_index}',
-                f'Target pubkey: {validator_pubkey_link(consolidation.target_pubkey, keys)}',
-                f'Target status: {consolidation.target_status}',
-                f'Target exit epoch: {consolidation.target_exit_epoch}',
-            ]
-        )
+        lines = []
+        for (source_operator, target_operator, target_index, problems), source_indexes in sources.items():
+            target = target_index if target_operator == source_operator else f'{target_operator} {target_index}'
+            line = f'{source_operator} {", ".join(source_indexes)} → {target}'
+            lines.append(f'{line} ({problems})' if problems else line)
+        details = '\n'.join(lines)
 
-    @staticmethod
-    def _describe_requested_to_exit_consolidation(consolidation: RequestedToExitConsolidation, keys):
-        return '\n'.join(
-            [
-                f'- Request source address: {consolidation.source_address}',
-                f'Source index: {consolidation.source_index}',
-                f'Source pubkey: {validator_pubkey_link(consolidation.source_pubkey, keys)}',
-                f'Target index: {consolidation.target_index}',
-                f'Target pubkey: {validator_pubkey_link(consolidation.target_pubkey, keys)}',
-            ]
-        )
+        with_link = f'{details} {beaconchain(slot, "explorer")}'
+        if len(with_link) <= MAX_SLOT_DETAILS_LENGTH:
+            return with_link
+        if len(details) <= MAX_SLOT_DETAILS_LENGTH:
+            return details
+        return details[: MAX_SLOT_DETAILS_LENGTH - 1] + '…'
 
     @duration_meter()
     def _update_last_requested_exit_indexes(self, watcher, el_block_number: Optional[int]) -> None:
