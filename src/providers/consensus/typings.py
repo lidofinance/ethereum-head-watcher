@@ -118,7 +118,7 @@ class DepositRequest(FromResponse):
     withdrawal_credentials: str
     amount: str
     signature: str
-    index: int
+    index: str
 
 
 @dataclass
@@ -173,6 +173,16 @@ class BlockDetailsResponse(Nested, FromResponse):
 class PendingConsolidation(Nested, FromResponse):
     source_index: str
     target_index: str
+
+
+@dataclass
+class PendingDeposit(FromResponse):
+    # https://ethereum.github.io/beacon-APIs/#/Beacon/getPendingDeposits
+    pubkey: str
+    withdrawal_credentials: str
+    amount: str
+    signature: str
+    slot: str
 
 
 @dataclass

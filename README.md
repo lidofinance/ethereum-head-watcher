@@ -10,6 +10,37 @@ Currently it supports:
  - new slashing events
  - unexpected exit events
  - forking events
+ - consolidation and withdrawal requests (EIP-7251, EIP-7002) related to Lido validators or the Withdrawal Vault
+ - deposits to the Lido withdrawal credentials that do not end up on a validator with them (see below)
+
+## Deposit checks
+
+The `deposit` handler takes every deposit request applied at the head whose withdrawal credentials are `0x01` or `0x02`
+credentials of one of `VALID_WITHDRAWAL_ADDRESSES`, and checks which credentials the key actually ended up with. The
+consensus layer takes them from the first deposit of the key with a valid signature and turns every later deposit into a
+top-up, so the history is read from the beacon state the deposit was applied to: the validator registry, and the pending
+deposits queue for a key that has no validator yet. A deposit of the key that comes before the first valid one is
+dropped by the consensus layer: it is the `InvalidSignature` alert when it is to our credentials and is ignored
+otherwise. Keys API is not involved in the decision; it only adds the operator name to the alert.
+
+Anyone can deposit with our withdrawal credentials, so an alert may be about a deposit Lido did not make. The
+alert names the module and the operator when the key is among the loaded Lido keys.
+
+The handler is off unless `ENABLED_HANDLERS` lists `deposit`. A head gets 8 seconds for the checks; whatever is not
+checked by then, or fails for any other reason, is reported with `HeadWatcherDepositCheckFailed`.
+
+| Alert                                              | Severity | When                                                                                          |
+|----------------------------------------------------|----------|-----------------------------------------------------------------------------------------------|
+| `HeadWatcherDepositFrontRun`                       | critical | the validator of the key has foreign withdrawal credentials: the deposit tops it up           |
+| `HeadWatcherDepositInvalidSignature`               | critical | the deposit has an invalid signature and no valid deposit of the key precedes it: ETH is lost |
+| `HeadWatcherDepositWrongWithdrawalCredentialsType` | high     | the validator has our withdrawal credentials, but of the other type (`0x01` vs `0x02`)        |
+| `HeadWatcherDepositCheckFailed`                    | high     | a node did not answer in time or answered something that does not match the block             |
+
+The handler needs only the consensus layer and `VALID_WITHDRAWAL_ADDRESSES`: without them the watcher does not start,
+and it logs them at startup. `WrongWithdrawalCredentialsType` takes the expected type from the deposit itself, so a
+Lido deposit of the wrong type to a new key is not caught. Signatures are verified with
+[blst](https://github.com/supranational/blst), built from the `vendor/blst` submodule (see below); with the handler
+enabled the watcher checks the bindings on a known deposit at startup and does not start without working ones.
 
 ## Run via docker to monitor Lido validators
 
@@ -19,8 +50,10 @@ Currently it supports:
 ## Run via local python (for development)
 
 1. Copy `.env.example` to `.env` and fill it with your values
-2. `poetry install`
-3. `poetry run python -m src.main`
+2. `git submodule update --init`
+3. `poetry install`
+4. `poetry run sh scripts/build_blst.sh` (needs `swig` and a C++ compiler) — builds the blst bindings into the venv
+5. `poetry run python -m src.main`
 
 ## Run with keys file to monitor your custom validators
 
@@ -74,9 +107,9 @@ in an error or a response body (`api_key`, `password`, `client_secret` and the l
 * **Required:** false
 * **Default:** false
 ---
-`ENABLED_HANDLERS` - Comma-separated list of configurable handlers enabled for this instance. Available handlers: `slashing`, `exits`, `consolidation`, `el_triggered_exit`. Chain reorganization monitoring is always enabled
+`ENABLED_HANDLERS` - Comma-separated list of configurable handlers enabled for this instance. Available handlers: `slashing`, `exits`, `consolidation`, `el_triggered_exit`, `deposit`. Chain reorganization monitoring is always enabled
 * **Required:** false
-* **Default:** all available handlers
+* **Default:** all available handlers except `deposit`, which runs only when listed
 ---
 `KEYS_SOURCE` - Keys source. If `keys_api` - application will fetch keys from Keys API, if `file` - application will fetch keys from `KEYS_FILE_PATH`
 * **Required:** false
@@ -167,6 +200,18 @@ in an error or a response body (`api_key`, `password`, `client_secret` and the l
 * **Default:** 5
 * **Note:** This variable don't change timeout for requests to blocks for keeping in sync with Ethereum head
 ---
+`VALIDATORS_INDEX_INCREMENTAL` - Refresh the validators index incrementally. After the initial full scan only validators with unknown indexes are fetched on every epoch (the validator registry is append-only). If `false`, the full validator set is downloaded and parsed on every epoch (legacy behavior)
+* **Required:** false
+* **Default:** true
+---
+`VALIDATORS_INDEX_CHUNK_SIZE` - Pagination page size for the incremental refresh: validator indexes requested per page.
+* **Required:** false
+* **Default:** 8192
+---
+`VALIDATORS_INDEX_REFETCH_TAIL` - Number of the most recent known validator indexes re-fetched on every incremental refresh to protect the index against reorgs near the head. `0` disables the tail re-fetch
+* **Required:** false
+* **Default:** 256
+---
 `EL_REQUEST_TIMEOUT` - Execution layer request timeout in seconds
 * **Required:** false
 * **Default:** 5
@@ -184,8 +229,10 @@ in an error or a response body (`api_key`, `password`, `client_secret` and the l
 * **Default:** 1
 ---
 `VALID_WITHDRAWAL_ADDRESSES` - A comma-separated list of addresses. Triggers a critical alert if a monitored
-execution_request contains a source_address matching any of these addresses.
-* **Required:** false
+execution_request contains a source_address matching any of these addresses. Deposits to `0x01`/`0x02` withdrawal
+credentials of these addresses are checked by the `deposit` handler. If empty, the other handlers take the Withdrawal
+Vault address from the Lido Locator when an execution layer is configured.
+* **Required:** with the `deposit` handler
 * **Default:** []
 ---
 `DISABLE_UNEXPECTED_EXIT_ALERTS` - A comma-separated list of module indexes for which unexpected exit alerts are

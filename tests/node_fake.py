@@ -63,6 +63,21 @@ class BeaconNodeFake:
         self.chain_id = chain_id
         self.requests: Counter = Counter()
         self.user_agents: list[str] = []
+        # Every id list the incremental refresh asked for, in order, so a test can see the windows it walked.
+        self.validator_id_batches: list[list[str]] = []
+        # A node that answers postStateValidators with the whole registry whatever ids were asked for.
+        self.ignore_validator_id_filter = False
+        # The pending deposits queue, served as is.
+        self.pending_deposits: list[dict] = []
+        # pubkey -> withdrawal credentials; zero credentials for any other validator.
+        self.withdrawal_credentials: dict[str, str] = {}
+        # Statuses to answer the next postStateValidators requests with before the data, one each.
+        self.post_validators_statuses: list[int] = []
+        # Endpoints that never answer, by the end of their path; `stop` lets go of them.
+        self.hanging: tuple[str, ...] = ()
+        # Endpoints that answer 200 and drop the connection halfway through the body.
+        self.truncated: tuple[str, ...] = ()
+        self._stopped = threading.Event()
         self._server = ThreadingHTTPServer(('127.0.0.1', 0), self._handler_class())
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
 
@@ -76,12 +91,14 @@ class BeaconNodeFake:
         return self
 
     def stop(self):
+        self._stopped.set()
         self._server.shutdown()
         self._server.server_close()
 
     def reset_counts(self):
         self.requests.clear()
         self.user_agents.clear()
+        self.validator_id_batches.clear()
 
     def _handler_class(self):
         fake = self
@@ -89,19 +106,50 @@ class BeaconNodeFake:
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):  # noqa: N802 - BaseHTTPRequestHandler's spelling
                 fake.user_agents.append(self.headers.get('User-Agent', ''))
+                if self._hangs():
+                    return
                 payload = fake.respond_to(urlparse(self.path).path)
+                if payload is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if self.path.endswith(fake.truncated):
+                    body = json.dumps(payload).encode()
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body[: len(body) // 2])
+                    return
+                send_json(self, payload)
+
+            def do_POST(self):  # noqa: N802 - BaseHTTPRequestHandler's spelling
+                fake.user_agents.append(self.headers.get('User-Agent', ''))
+                length = int(self.headers.get('Content-Length', 0))
+                body = json.loads(self.rfile.read(length) or b'{}')
+                if self._hangs():
+                    return
+                if fake.post_validators_statuses:
+                    fake.requests['POST states/{state}/validators'] += 1
+                    self.send_response(fake.post_validators_statuses.pop(0))
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                payload = fake.respond_to_post(urlparse(self.path).path, body)
                 if payload is None:
                     self.send_response(404)
                     self.end_headers()
                     return
                 send_json(self, payload)
 
+            def _hangs(self) -> bool:
+                return self.path.endswith(fake.hanging) and fake._stopped.wait()  # pylint: disable=protected-access
+
             def log_message(self, *args):
                 pass
 
         return Handler
 
-    def respond_to(self, path: str):
+    def respond_to(self, path: str):  # pylint: disable=too-many-return-statements
         # Counted by endpoint shape rather than by full path: what matters for a budget is how many
         # header reads a day, not which slot each one was for.
         if path == '/eth/v1/beacon/genesis':
@@ -131,9 +179,28 @@ class BeaconNodeFake:
             self.requests['blocks/{root}'] += 1
             slot = self._slot_from(path.rsplit('/', 1)[1])
             return {'version': 'electra', 'execution_optimistic': False, 'data': self._block(slot)}
+        if path.startswith('/eth/v1/beacon/states/') and path.endswith('/pending_deposits'):
+            self.requests['states/{state}/pending_deposits'] += 1
+            return {'execution_optimistic': False, 'finalized': False, 'data': self.pending_deposits}
         if path.startswith('/eth/v1/beacon/states/') and path.endswith('/validators'):
             self.requests['states/{state}/validators'] += 1
             return {'execution_optimistic': False, 'data': [self._validator(i, k) for i, k in self.validators.items()]}
+        return None
+
+    def respond_to_post(self, path: str, body: dict):
+        if path.startswith('/eth/v1/beacon/states/') and path.endswith('/validators'):
+            # Counted apart from the GET stream: which of the two the watcher reached for is the whole
+            # question for the incremental refresh.
+            self.requests['POST states/{state}/validators'] += 1
+            ids = [str(i) for i in body.get('ids', [])]
+            self.validator_id_batches.append(ids)
+            if self.ignore_validator_id_filter:
+                selected = self.validators.items()
+            else:
+                wanted = set(ids)
+                # The spec takes an index or a pubkey for every id
+                selected = [(i, k) for i, k in self.validators.items() if i in wanted or k in wanted]
+            return {'execution_optimistic': False, 'data': [self._validator(i, k) for i, k in selected]}
         return None
 
     def _slot_from(self, identifier: str) -> int:
@@ -186,7 +253,7 @@ class BeaconNodeFake:
             'status': 'active_ongoing',
             'validator': {
                 'pubkey': pubkey,
-                'withdrawal_credentials': '0x' + '00' * 32,
+                'withdrawal_credentials': self.withdrawal_credentials.get(pubkey, '0x' + '00' * 32),
                 'effective_balance': '32000000000',
                 'slashed': False,
                 'activation_eligibility_epoch': '0',

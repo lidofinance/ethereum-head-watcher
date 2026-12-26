@@ -190,3 +190,155 @@ def test_the_validator_index_is_read_once_per_epoch_boundary(keys_file, monkeypa
         assert node.requests['states/{state}/validators'] == 1
     finally:
         node.stop()
+
+
+# --- the incremental validator index refresh ---------------------------------------------------------------
+# A contiguous registry, which is what the incremental refresh needs: it walks indexes, so a hole below the
+# highest known index would never be filled by a windowed fetch.
+CONTIGUOUS = {str(i): '0x' + f'{i + 1:02x}' * 48 for i in range(4)}
+
+
+class Clock:
+    """A clock a test moves by hand, in place of `time` inside the watcher module."""
+
+    def __init__(self, now: float):
+        self.now = now
+
+    def time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+
+@pytest.fixture
+def at_epoch_boundary(monkeypatch):
+    """Freeze the watcher on the first slot of an epoch, where `_update_validators` does its work."""
+
+    def install(watcher) -> Clock:
+        epoch = current_slot() // 32 + 1
+        clock = Clock(watcher.genesis_time + epoch * 32 * 12 + 1)
+        monkeypatch.setattr(watcher_module, 'time', clock)
+        return clock
+
+    return install
+
+
+def next_epoch(clock: Clock) -> None:
+    clock.now += 32 * 12
+
+
+def test_the_first_refresh_is_a_full_scan_and_the_next_one_only_walks_the_tail(
+    keys_file, monkeypatch, at_epoch_boundary
+):
+    # Nothing is known yet, so the first refresh has to stream the whole registry; from then on the registry is
+    # append-only, and a window starting a tail below the highest known index is enough.
+    node = BeaconNodeFake(validators=dict(CONTIGUOUS)).start()
+    try:
+        monkeypatch.setattr(variables, 'VALIDATORS_INDEX_INCREMENTAL', True)
+        monkeypatch.setattr(variables, 'VALIDATORS_INDEX_CHUNK_SIZE', 4)
+        monkeypatch.setattr(variables, 'VALIDATORS_INDEX_REFETCH_TAIL', 2)
+        watcher = build_watcher(node, monkeypatch)
+        clock = at_epoch_boundary(watcher)
+
+        watcher._update_validators().result()  # pylint: disable=protected-access
+        assert watcher.indexed_validators_keys == CONTIGUOUS
+        assert node.requests['states/{state}/validators'] == 1
+        assert node.requests['POST states/{state}/validators'] == 0
+
+        # A validator activated since the last refresh is picked up by the window
+        newcomer = {'4': '0x' + 'b1' * 48}
+        node.validators.update(newcomer)
+        next_epoch(clock)
+        watcher._update_validators().result()  # pylint: disable=protected-access
+
+        assert watcher.indexed_validators_keys == {**CONTIGUOUS, **newcomer}
+        # The whole registry was never streamed again
+        assert node.requests['states/{state}/validators'] == 1
+        # Tail of 2 below index 4, so the window opens at 2 and stops on the first short page
+        assert node.validator_id_batches == [['2', '3', '4', '5']]
+    finally:
+        node.stop()
+
+
+def test_the_incremental_refresh_is_read_once_per_epoch_boundary(keys_file, monkeypatch, at_epoch_boundary):
+    # While a head waits for the keys, the cycle runs every second and reschedules the updaters. The guard that
+    # holds for the full scan has to hold for the incremental one too, or every retry is another round of POSTs.
+    node = BeaconNodeFake(validators=dict(CONTIGUOUS)).start()
+    try:
+        monkeypatch.setattr(variables, 'VALIDATORS_INDEX_INCREMENTAL', True)
+        monkeypatch.setattr(variables, 'VALIDATORS_INDEX_CHUNK_SIZE', 8)
+        monkeypatch.setattr(variables, 'VALIDATORS_INDEX_REFETCH_TAIL', 2)
+        watcher = build_watcher(node, monkeypatch)
+        clock = at_epoch_boundary(watcher)
+
+        watcher._update_validators().result()  # pylint: disable=protected-access
+        next_epoch(clock)
+        for _ in range(3):
+            watcher._update_validators().result()  # pylint: disable=protected-access
+
+        assert node.requests['states/{state}/validators'] == 1
+        assert node.requests['POST states/{state}/validators'] == 1
+    finally:
+        node.stop()
+
+
+def test_a_node_that_ignores_the_id_filter_falls_back_to_a_full_scan(caplog, keys_file, monkeypatch, at_epoch_boundary):
+    # Answering a windowed request with the whole registry would otherwise look like an endless run of full pages,
+    # and the watcher would walk the registry until it hit the request cap.
+    node = BeaconNodeFake(validators=dict(CONTIGUOUS)).start()
+    try:
+        monkeypatch.setattr(variables, 'VALIDATORS_INDEX_INCREMENTAL', True)
+        monkeypatch.setattr(variables, 'VALIDATORS_INDEX_CHUNK_SIZE', 2)
+        monkeypatch.setattr(variables, 'VALIDATORS_INDEX_REFETCH_TAIL', 1)
+        watcher = build_watcher(node, monkeypatch)
+        clock = at_epoch_boundary(watcher)
+
+        watcher._update_validators().result()  # pylint: disable=protected-access
+        caplog.set_level(logging.INFO)
+        node.ignore_validator_id_filter = True
+        next_epoch(clock)
+        watcher._update_validators().result()  # pylint: disable=protected-access
+
+        assert 'node is ignoring the id filter' in caplog.text
+        assert node.requests['states/{state}/validators'] == 2  # the fallback streamed the registry again
+        assert watcher.indexed_validators_keys == CONTIGUOUS
+    finally:
+        node.stop()
+
+
+def test_an_index_with_holes_falls_back_to_a_full_scan(keys_file, monkeypatch, at_epoch_boundary):
+    # VALIDATORS is 100, 101 and 900: a window walking up from the highest known index would never fill the gaps
+    # an interrupted scan left behind.
+    node = BeaconNodeFake(validators=dict(VALIDATORS)).start()
+    try:
+        monkeypatch.setattr(variables, 'VALIDATORS_INDEX_INCREMENTAL', True)
+        watcher = build_watcher(node, monkeypatch)
+        clock = at_epoch_boundary(watcher)
+
+        watcher._update_validators().result()  # pylint: disable=protected-access
+        next_epoch(clock)
+        watcher._update_validators().result()  # pylint: disable=protected-access
+
+        assert node.requests['POST states/{state}/validators'] == 0
+        assert node.requests['states/{state}/validators'] == 2
+        assert watcher.indexed_validators_keys == VALIDATORS
+    finally:
+        node.stop()
+
+
+def test_the_incremental_refresh_can_be_turned_off(keys_file, monkeypatch, at_epoch_boundary):
+    node = BeaconNodeFake(validators=dict(CONTIGUOUS)).start()
+    try:
+        monkeypatch.setattr(variables, 'VALIDATORS_INDEX_INCREMENTAL', False)
+        watcher = build_watcher(node, monkeypatch)
+        clock = at_epoch_boundary(watcher)
+
+        watcher._update_validators().result()  # pylint: disable=protected-access
+        next_epoch(clock)
+        watcher._update_validators().result()  # pylint: disable=protected-access
+
+        assert node.requests['POST states/{state}/validators'] == 0
+        assert node.requests['states/{state}/validators'] == 2
+    finally:
+        node.stop()
